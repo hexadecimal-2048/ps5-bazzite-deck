@@ -1,0 +1,74 @@
+diff --git a/drivers/iommu/amd/iommu.c b/drivers/iommu/amd/iommu.c
+index b19496f8c1b0..af5b3ce5941c 100644
+--- a/drivers/iommu/amd/iommu.c
++++ b/drivers/iommu/amd/iommu.c
+@@ -3154,6 +3154,47 @@
+ 	return dev_data->defer_attach;
+ }
+ 
++/*
++ * PS5 R55: report software-known requester relationships and the existing
++ * default-domain decision. No extra config-space or MMIO reads, mapping
++ * changes, or ownership changes. Opt in with the existing amd_iommu_dump.
++ */
++static int ps5_r55_alias(struct pci_dev *origin, u16 alias, void *data)
++{
++	struct pci_dev *pdev = data;
++
++	dev_info(&pdev->dev, "PS5-R55 alias origin=%s rid=%04x segment=%04x\n",
++		 pci_name(origin), alias, pci_domain_nr(origin->bus));
++	return 0;
++}
++
++static int ps5_r55_domain_report(struct device *dev,
++				struct iommu_dev_data *dev_data, int type)
++{
++	struct pci_dev *pdev;
++	struct amd_iommu *iommu;
++	const char *preference;
++
++	if (!IS_ENABLED(CONFIG_X86_PS5) || !amd_iommu_dump ||
++	    !dev_is_pci(dev) || !dev_data)
++		return type;
++
++	pdev = to_pci_dev(dev);
++	iommu = rlookup_amd_iommu(dev);
++	if (!iommu)
++		return type;
++
++	preference = type == IOMMU_DOMAIN_IDENTITY ? "identity" :
++		     type == IOMMU_DOMAIN_DMA ? "DMA" : "auto";
++	dev_info(dev, "PS5-R55 preference=%s rid=%04x ivrs=%04x pasid=%u untrusted=%u mem_encrypt=%u snp=%u\n",
++		 preference, pci_dev_id(pdev),
++		 iommu->pci_seg->alias_table[pci_dev_id(pdev)],
++		 !!pdev_pasid_supported(dev_data), !!pdev->untrusted,
++		 !!cc_platform_has(CC_ATTR_MEM_ENCRYPT), !!amd_iommu_snp_en);
++	pci_for_each_dma_alias(pdev, ps5_r55_alias, pdev);
++	return type;
++}
++
+ static int amd_iommu_def_domain_type(struct device *dev)
+ {
+ 	struct iommu_dev_data *dev_data;
+@@ -3164,7 +3205,7 @@
+ 
+ 	/* Always use DMA domain for untrusted device */
+ 	if (dev_is_pci(dev) && to_pci_dev(dev)->untrusted)
+-		return IOMMU_DOMAIN_DMA;
++		return ps5_r55_domain_report(dev, dev_data, IOMMU_DOMAIN_DMA);
+ 
+ 	/*
+ 	 * Do not identity map IOMMUv2 capable devices when:
+@@ -3176,10 +3217,10 @@
+ 	if (pdev_pasid_supported(dev_data) &&
+ 	    !cc_platform_has(CC_ATTR_MEM_ENCRYPT) &&
+ 	    !amd_iommu_snp_en) {
+-		return IOMMU_DOMAIN_IDENTITY;
++		return ps5_r55_domain_report(dev, dev_data, IOMMU_DOMAIN_IDENTITY);
+ 	}
+ 
+-	return 0;
++	return ps5_r55_domain_report(dev, dev_data, 0);
+ }
+ 
+ static bool amd_iommu_enforce_cache_coherency(struct iommu_domain *domain)

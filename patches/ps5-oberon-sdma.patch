@@ -1,0 +1,664 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.c
+index d732be3c2be4..b279855e79d7 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.c
+@@ -22,6 +22,8 @@
+  */
+ 
+ #include <linux/firmware.h>
++#include <linux/delay.h>
++#include <linux/moduleparam.h>
+ #include "amdgpu.h"
+ #include "amdgpu_sdma.h"
+ #include "amdgpu_ras.h"
+@@ -29,6 +31,12 @@
+ #include "gc/gc_10_1_0_offset.h"
+ #include "gc/gc_10_3_0_sh_mask.h"
+ 
++#ifdef CONFIG_X86_PS5
++static bool ps5_sdma_recovery_checks;
++module_param(ps5_sdma_recovery_checks, bool, 0444);
++MODULE_PARM_DESC(ps5_sdma_recovery_checks, "Propagate Oberon SDMA runtime queue stop/restore errors");
++#endif
++
+ #define AMDGPU_CSA_SDMA_SIZE 64
+ /* SDMA CSA reside in the 3rd page of CSA */
+ #define AMDGPU_CSA_SDMA_OFFSET (4096 * 2)
+@@ -550,22 +558,30 @@
+ }
+ 
+ /**
+- * amdgpu_sdma_reset_engine - Reset a specific SDMA engine
++ * amdgpu_sdma_reset_engine_impl - Reset a specific SDMA engine
+  * @adev: Pointer to the AMDGPU device
+  * @instance_id: Logical ID of the SDMA engine instance to reset
+  * @caller_handles_kernel_queues: Skip kernel queue processing. Caller
+  * will handle it.
++ * @strict_test: Propagate queue callback errors for the isolated boot test.
+  *
+  * Returns: 0 on success, or a negative error code on failure.
+  */
+-int amdgpu_sdma_reset_engine(struct amdgpu_device *adev, uint32_t instance_id,
+-			     bool caller_handles_kernel_queues)
++static int amdgpu_sdma_reset_engine_impl(struct amdgpu_device *adev,
++					 u32 instance_id,
++					 bool caller_handles_kernel_queues,
++					 bool strict_test)
+ {
+ 	struct amdgpu_sdma_instance *sdma_instance = &adev->sdma.instance[instance_id];
+ 	struct amdgpu_ring *gfx_ring = &sdma_instance->ring;
+ 	struct amdgpu_ring *page_ring = &sdma_instance->page;
+ 	struct amdgpu_fence *gfx_fence, *page_fence;
+-	int ret = 0;
++	int ret = 0, queue_ret;
++	bool strict = strict_test;
++
++#ifdef CONFIG_X86_PS5
++	strict |= ps5_sdma_recovery_checks && amdgpu_is_oberon_research_device(adev);
++#endif
+ 
+ 	if (amdgpu_sriov_vf(adev))
+ 		return -EOPNOTSUPP;
+@@ -577,7 +593,9 @@
+ 		 * This ensures that no new tasks are submitted to the queues while
+ 		 * the reset is in progress.
+ 		 */
++		amdgpu_oberon_recovery_log(gfx_ring, "sched_stop_begin", 0);
+ 		drm_sched_wqueue_stop(&gfx_ring->sched);
++		amdgpu_oberon_recovery_log(gfx_ring, "sched_stop_end", 0);
+ 		gfx_fence = amdgpu_ring_find_guilty_fence(gfx_ring);
+ 		amdgpu_ring_reset_helper_begin(gfx_ring, gfx_fence);
+ 
+@@ -589,22 +607,48 @@
+ 	}
+ 
+ 	if (sdma_instance->funcs->stop_kernel_queue) {
+-		sdma_instance->funcs->stop_kernel_queue(gfx_ring);
+-		if (adev->sdma.has_page_queue)
+-			sdma_instance->funcs->stop_kernel_queue(page_ring);
++		amdgpu_oberon_recovery_log(gfx_ring, "sdma_stop_begin", 0);
++		queue_ret = sdma_instance->funcs->stop_kernel_queue(gfx_ring);
++		amdgpu_oberon_recovery_log(gfx_ring, "sdma_stop_end", queue_ret);
++		if (strict && queue_ret) {
++			ret = queue_ret;
++			goto exit;
++		}
++		if (adev->sdma.has_page_queue) {
++			queue_ret = sdma_instance->funcs->stop_kernel_queue(page_ring);
++			amdgpu_oberon_recovery_log(page_ring, "sdma_stop_end", queue_ret);
++			if (strict && queue_ret) {
++				ret = queue_ret;
++				goto exit;
++			}
++		}
+ 	}
+ 
+ 	/* Perform the SDMA reset for the specified instance */
++	amdgpu_oberon_recovery_log(gfx_ring, "sdma_engine_reset_begin", 0);
+ 	ret = amdgpu_sdma_soft_reset(adev, instance_id);
++	amdgpu_oberon_recovery_log(gfx_ring, "sdma_engine_reset_end", ret);
+ 	if (ret) {
+ 		dev_err(adev->dev, "Failed to reset SDMA logical instance %u\n", instance_id);
+ 		goto exit;
+ 	}
+ 
+ 	if (sdma_instance->funcs->start_kernel_queue) {
+-		sdma_instance->funcs->start_kernel_queue(gfx_ring);
+-		if (adev->sdma.has_page_queue)
+-			sdma_instance->funcs->start_kernel_queue(page_ring);
++		amdgpu_oberon_recovery_log(gfx_ring, "sdma_restore_begin", 0);
++		queue_ret = sdma_instance->funcs->start_kernel_queue(gfx_ring);
++		amdgpu_oberon_recovery_log(gfx_ring, "sdma_restore_end", queue_ret);
++		if (strict && queue_ret) {
++			ret = queue_ret;
++			goto exit;
++		}
++		if (adev->sdma.has_page_queue) {
++			queue_ret = sdma_instance->funcs->start_kernel_queue(page_ring);
++			amdgpu_oberon_recovery_log(page_ring, "sdma_restore_end", queue_ret);
++			if (strict && queue_ret) {
++				ret = queue_ret;
++				goto exit;
++			}
++		}
+ 	}
+ 
+ exit:
+@@ -617,7 +661,9 @@
+ 			ret = amdgpu_ring_reset_helper_end(gfx_ring, gfx_fence);
+ 			if (ret)
+ 				goto unlock;
++			amdgpu_oberon_recovery_log(gfx_ring, "sched_start_begin", 0);
+ 			drm_sched_wqueue_start(&gfx_ring->sched);
++			amdgpu_oberon_recovery_log(gfx_ring, "sched_start_end", 0);
+ 			if (adev->sdma.has_page_queue) {
+ 				ret = amdgpu_ring_reset_helper_end(page_ring, page_fence);
+ 				if (ret)
+@@ -631,3 +677,147 @@
+ 
+ 	return ret;
+ }
++
++int amdgpu_sdma_reset_engine(struct amdgpu_device *adev, u32 instance_id,
++                            bool caller_handles_kernel_queues)
++{
++	return amdgpu_sdma_reset_engine_impl(adev, instance_id,
++					    caller_handles_kernel_queues, false);
++}
++
++#ifdef CONFIG_X86_PS5
++/* Called only during initial device IP init, before TTM buffer migration
++ * enablement, KFD device init and DRM registration. Scheduler-aware mode
++ * exercises pause/start and the empty-fence helpers; no live clients.
++ */
++static int oberon_sdma_boot_idle(struct amdgpu_ring *ring)
++{
++	u64 rp = 0, wp = 0, sw = 0;
++	int i;
++
++	for (i = 0; i < 1000; i++) {
++		rp = amdgpu_ring_get_rptr(ring);
++		wp = amdgpu_ring_get_wptr(ring);
++		sw = READ_ONCE(ring->wptr);
++		if ((rp & ring->ptr_mask) == (sw & ring->ptr_mask) &&
++		    (wp & ring->ptr_mask) == (sw & ring->ptr_mask) &&
++		    !amdgpu_fence_count_emitted(ring))
++			return 0;
++		udelay(10);
++	}
++	dev_err(ring->adev->dev,
++		"ps5-sdma-boot: ring=%s idle check failed rp=%llx wp=%llx sw=%llx pending=%u\n",
++		ring->name, (unsigned long long)rp, (unsigned long long)wp,
++		(unsigned long long)sw, amdgpu_fence_count_emitted(ring));
++	return -ETIMEDOUT;
++}
++
++static int oberon_sdma_boot_ring_test(struct amdgpu_ring *ring, const char *stage)
++{
++	int r;
++
++	dev_info(ring->adev->dev, "ps5-sdma-boot: ring=%s stage=%s begin\n",
++		 ring->name, stage);
++	r = amdgpu_ring_test_ring(ring);
++	if (!r)
++		r = oberon_sdma_boot_idle(ring);
++	dev_info(ring->adev->dev, "ps5-sdma-boot: ring=%s stage=%s ret=%d\n",
++		 ring->name, stage, r);
++	return r;
++}
++
++static int oberon_sdma_init_test(struct amdgpu_device *adev, int instance,
++				 bool scheduler_aware)
++{
++	struct amdgpu_ring *ring, *peer;
++	const struct amdgpu_sdma_funcs *funcs;
++	int i, r;
++
++	if (!amdgpu_is_oberon_research_device(adev) ||
++	    amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 0, 1) ||
++	    adev->sdma.num_instances != 2 || adev->sdma.has_page_queue ||
++	    instance < 0 || instance > 1) {
++		dev_warn(adev->dev, "ps5-sdma-boot: skipped unsupported topology or instance=%d\n", instance);
++		return 0;
++	}
++
++	/* Both rings must already have passed initial hardware setup. */
++	for (i = 0; i < 2; i++) {
++		ring = &adev->sdma.instance[i].ring;
++		funcs = adev->sdma.instance[i].funcs;
++		if (!ring->sched.ready || !ring->fence_drv.initialized ||
++		    !ring->funcs || !ring->funcs->test_ring ||
++		    !ring->funcs->get_rptr || !ring->funcs->get_wptr ||
++		    !funcs || !funcs->stop_kernel_queue ||
++		    !funcs->start_kernel_queue || !funcs->soft_reset_kernel_queue ||
++		    !amdgpu_ring_is_reset_type_supported(ring, AMDGPU_RESET_TYPE_PER_QUEUE)) {
++			dev_warn(adev->dev, "ps5-sdma-boot: skipped ring %d not ready or missing callbacks\n", i);
++			return 0;
++		}
++		if (scheduler_aware && (!amdgpu_ring_sched_ready(ring) ||
++				       drm_sched_is_stopped(&ring->sched))) {
++			dev_warn(adev->dev, "ps5-sdma-sched: ring %d scheduler unavailable; skipped\n", i);
++			return 0;
++		}
++		if (oberon_sdma_boot_idle(ring)) {
++			dev_warn(adev->dev, "ps5-sdma-boot: skipped ring %d not demonstrably idle\n", i);
++			return 0;
++		}
++	}
++
++	ring = &adev->sdma.instance[instance].ring;
++	peer = &adev->sdma.instance[instance ^ 1].ring;
++	dev_info(adev->dev, "ps5-sdma-boot: target=%s peer=%s test begin scheduler_aware=%u\n",
++		 ring->name, peer->name, (unsigned int)scheduler_aware);
++	r = oberon_sdma_boot_ring_test(ring, "pre_target");
++	if (r)
++		goto fail;
++	r = oberon_sdma_boot_ring_test(peer, "pre_peer");
++	if (r)
++		goto fail;
++
++	dev_info(adev->dev, "ps5-sdma-boot: target=%s stage=reset_begin\n", ring->name);
++	/* Strict here only; the normal runtime policy stays independently selectable. */
++	r = amdgpu_sdma_reset_engine_impl(adev, instance, !scheduler_aware, true);
++	dev_info(adev->dev, "ps5-sdma-boot: target=%s stage=reset_end ret=%d\n", ring->name, r);
++	if (r)
++		goto fail;
++	r = oberon_sdma_boot_ring_test(ring, "post_target");
++	if (r)
++		goto fail;
++	r = oberon_sdma_boot_ring_test(peer, "post_peer");
++	if (r)
++		goto fail;
++	if (scheduler_aware) {
++		for (i = 0; i < 2; i++) {
++			struct amdgpu_ring *check = &adev->sdma.instance[i].ring;
++
++			if (!amdgpu_ring_sched_ready(check) ||
++			    drm_sched_is_stopped(&check->sched)) {
++				r = -EIO;
++				goto fail;
++			}
++			dev_info(adev->dev, "ps5-sdma-sched: ring=%s scheduler_ready=1 stopped=0\n",
++				 check->name);
++		}
++	}
++	dev_info(adev->dev, "ps5-sdma-boot: PASS target=%s peer=%s scheduler_aware=%u; no pending work\n",
++		 ring->name, peer->name, (unsigned int)scheduler_aware);
++	return 0;
++fail:
++	/* Do not expose an unverified engine or escalate to full GPU reset. */
++	dev_err(adev->dev, "ps5-sdma-boot: FAIL target=%s ret=%d; aborting device init, no retry\n",
++		ring->name, r);
++	return r;
++}
++
++int amdgpu_oberon_sdma_boot_test(struct amdgpu_device *adev, int instance)
++{
++	return oberon_sdma_init_test(adev, instance, false);
++}
++
++int amdgpu_oberon_sdma_sched_test(struct amdgpu_device *adev, int instance)
++{
++	return oberon_sdma_init_test(adev, instance, true);
++}
++#endif
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.h
+index 4f4e56022c97..df668f479912 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_sdma.h
+@@ -159,6 +159,10 @@
+ 
+ int amdgpu_sdma_reset_engine(struct amdgpu_device *adev, uint32_t instance_id,
+ 			     bool caller_handles_kernel_queues);
++#ifdef CONFIG_X86_PS5
++int amdgpu_oberon_sdma_boot_test(struct amdgpu_device *adev, int instance);
++int amdgpu_oberon_sdma_sched_test(struct amdgpu_device *adev, int instance);
++#endif
+ 
+ #define amdgpu_emit_copy_buffer(adev, ib, s, d, b, t) (adev)->mman.buffer_funcs->emit_copy_buffer((ib),  (s), (d), (b), (t))
+ #define amdgpu_emit_fill_buffer(adev, ib, s, d, b) (adev)->mman.buffer_funcs->emit_fill_buffer((ib), (s), (d), (b))
+diff --git a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+index f7778624538b..0ebb24625785 100644
+--- a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+@@ -54,6 +54,27 @@
+ MODULE_FIRMWARE("amdgpu/cyan_skillfish2_sdma.bin");
+ MODULE_FIRMWARE("amdgpu/cyan_skillfish2_sdma1.bin");
+ 
++/* Opt-in experiments for the observed base PS5 PCI device only. */
++static bool ps5_sdma_trace;
++module_param_named(ps5_sdma_trace, ps5_sdma_trace, bool, 0444);
++MODULE_PARM_DESC(ps5_sdma_trace, "Oberon 13fb: trace SDMA boot and sleep transitions");
++
++static bool ps5_sdma_fix_stop_mask;
++module_param_named(ps5_sdma_fix_stop_mask, ps5_sdma_fix_stop_mask, bool, 0444);
++MODULE_PARM_DESC(ps5_sdma_fix_stop_mask, "Oberon 13fb: correct SDMA ring stop instance mask");
++
++static bool ps5_sdma_resume_reset;
++module_param_named(ps5_sdma_resume_reset, ps5_sdma_resume_reset, bool, 0444);
++MODULE_PARM_DESC(ps5_sdma_resume_reset, "Oberon 13fb: reset SDMA engines before system resume init");
++
++static bool sdma_v5_0_ps5_target(struct amdgpu_device *adev)
++{
++	return IS_ENABLED(CONFIG_X86_PS5) &&
++	       adev->asic_type == CHIP_CYAN_SKILLFISH &&
++	       adev->pdev->device == 0x13fb && !amdgpu_sriov_vf(adev) &&
++	       !adev->no_hw_access;
++}
++
+ #define SDMA1_REG_OFFSET 0x600
+ #define SDMA0_HYP_DEC_REG_START 0x5880
+ #define SDMA0_HYP_DEC_REG_END 0x5893
+@@ -232,6 +253,106 @@
+ 	return base + internal_offset;
+ }
+ 
++/* Read the same SDMA register families used by the existing driver.
++ * Only invoked at controlled lifecycle boundaries, not while polling.
++ * Hardware pointers and CPU shadow pointers are raw byte offsets.
++ */
++static void sdma_v5_0_ps5_snapshot(struct amdgpu_device *adev, int i,
++				  const char *phase)
++{
++	struct amdgpu_ring *ring = &adev->sdma.instance[i].ring;
++	u64 rp = 0, wp = 0;
++
++	if (!ps5_sdma_trace || !sdma_v5_0_ps5_target(adev))
++		return;
++
++	if (ring->rptr_cpu_addr)
++		rp = READ_ONCE(*(u64 *)ring->rptr_cpu_addr);
++	if (ring->wptr_cpu_addr)
++		wp = READ_ONCE(*(u64 *)ring->wptr_cpu_addr);
++
++#define PS5_SDMA_READ(reg) RREG32_SOC15_IP(GC, \
++			sdma_v5_0_get_reg_offset(adev, i, reg))
++	dev_info(adev->dev,
++		 "ps5-pm-sdma: %s sdma%d f32=%08x status=%08x status1=%08x cntl=%08x rb=%08x ib=%08x vm=%08x\n",
++		 phase, i, PS5_SDMA_READ(mmSDMA0_F32_CNTL),
++		 PS5_SDMA_READ(mmSDMA0_STATUS_REG),
++		 PS5_SDMA_READ(mmSDMA0_STATUS1_REG),
++		 PS5_SDMA_READ(mmSDMA0_CNTL),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_CNTL),
++		 PS5_SDMA_READ(mmSDMA0_GFX_IB_CNTL),
++		 PS5_SDMA_READ(mmSDMA0_VM_CNTL));
++	dev_info(adev->dev,
++		 "ps5-pm-sdma: %s sdma%d hw_rp=%08x:%08x hw_wp=%08x:%08x shadow_rp=%016llx shadow_wp=%016llx sw_wp_dw=%016llx\n",
++		 phase, i, PS5_SDMA_READ(mmSDMA0_GFX_RB_RPTR_HI),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_RPTR),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_WPTR_HI),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_WPTR),
++		 (unsigned long long)rp, (unsigned long long)wp,
++		 (unsigned long long)ring->wptr);
++	dev_info(adev->dev,
++		 "ps5-pm-sdma: %s sdma%d db=%08x db_offset=%08x db_index=%x use_db=%u poll=%08x rb_base=%08x:%08x rb_gpu=%016llx\n",
++		 phase, i, PS5_SDMA_READ(mmSDMA0_GFX_DOORBELL),
++		 PS5_SDMA_READ(mmSDMA0_GFX_DOORBELL_OFFSET),
++		 ring->doorbell_index, (unsigned int)ring->use_doorbell,
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_WPTR_POLL_CNTL),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_BASE_HI),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_BASE),
++		 (unsigned long long)ring->gpu_addr);
++	dev_info(adev->dev,
++		 "ps5-pm-sdma: %s sdma%d rp_addr=%08x:%08x rp_gpu=%016llx wp_addr=%08x:%08x wp_gpu=%016llx utcl1=%08x\n",
++		 phase, i, PS5_SDMA_READ(mmSDMA0_GFX_RB_RPTR_ADDR_HI),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_RPTR_ADDR_LO),
++		 (unsigned long long)ring->rptr_gpu_addr,
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_WPTR_POLL_ADDR_HI),
++		 PS5_SDMA_READ(mmSDMA0_GFX_RB_WPTR_POLL_ADDR_LO),
++		 (unsigned long long)ring->wptr_gpu_addr,
++		 PS5_SDMA_READ(mmSDMA0_UTCL1_CNTL));
++#undef PS5_SDMA_READ
++}
++
++/* Read-only snapshots, not atomic. Never sample while reset is asserted. */
++static void oberon_sdma_vm_snapshot(struct amdgpu_device *adev, int i,
++				    const char *phase)
++{
++	if (!amdgpu_oberon_vm_research_enabled(adev))
++		return;
++#define OBR_READ(reg) RREG32(sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_##reg))
++	dev_info(adev->dev,
++		 "ps5-sdma-vm: phase=%s engine=%d f32_cntl=%08x freeze=%08x status_reg=%08x status1_reg=%08x\n",
++		 phase, i, OBR_READ(F32_CNTL), OBR_READ(FREEZE), OBR_READ(STATUS_REG), OBR_READ(STATUS1_REG));
++	dev_info(adev->dev,
++		 "ps5-sdma-vm: phase=%s engine=%d status2_reg=%08x status3_reg=%08x cntl=%08x vm_cntl=%08x\n",
++		 phase, i, OBR_READ(STATUS2_REG), OBR_READ(STATUS3_REG), OBR_READ(CNTL), OBR_READ(VM_CNTL));
++	dev_info(adev->dev,
++		 "ps5-sdma-vm: phase=%s engine=%d utcl1_cntl=%08x utcl1_page=%08x utcl1_rd_status=%08x utcl1_wr_status=%08x\n",
++		 phase, i, OBR_READ(UTCL1_CNTL), OBR_READ(UTCL1_PAGE), OBR_READ(UTCL1_RD_STATUS), OBR_READ(UTCL1_WR_STATUS));
++	dev_info(adev->dev,
++		 "ps5-sdma-vm: phase=%s engine=%d chicken_bits=%08x clk_ctrl=%08x power_cntl=%08x phase0_quantum=%08x\n",
++		 phase, i, OBR_READ(CHICKEN_BITS), OBR_READ(CLK_CTRL), OBR_READ(POWER_CNTL), OBR_READ(PHASE0_QUANTUM));
++	dev_info(adev->dev,
++		 "ps5-sdma-vm: phase=%s engine=%d phase1_quantum=%08x phase2_quantum=%08x gfx_rb_cntl=%08x gfx_ib_cntl=%08x\n",
++		 phase, i, OBR_READ(PHASE1_QUANTUM), OBR_READ(PHASE2_QUANTUM), OBR_READ(GFX_RB_CNTL), OBR_READ(GFX_IB_CNTL));
++	dev_info(adev->dev,
++		 "ps5-sdma-vm: phase=%s engine=%d gfx_rb_wptr_poll_cntl=%08x gfx_doorbell=%08x gfx_doorbell_offset=%08x ucode_checksum=%08x\n",
++		 phase, i, OBR_READ(GFX_RB_WPTR_POLL_CNTL), OBR_READ(GFX_DOORBELL), OBR_READ(GFX_DOORBELL_OFFSET), OBR_READ(UCODE_CHECKSUM));
++	dev_info(adev->dev,
++		 "ps5-sdma-vm: phase=%s engine=%d gfx_rb_rptr=%08x gfx_rb_rptr_hi=%08x gfx_rb_wptr=%08x gfx_rb_wptr_hi=%08x\n",
++		 phase, i, OBR_READ(GFX_RB_RPTR), OBR_READ(GFX_RB_RPTR_HI), OBR_READ(GFX_RB_WPTR), OBR_READ(GFX_RB_WPTR_HI));
++#undef OBR_READ
++}
++
++static void sdma_v5_0_ps5_snapshot_all(struct amdgpu_device *adev,
++				      const char *phase)
++{
++	int i;
++
++	if (!ps5_sdma_trace || !sdma_v5_0_ps5_target(adev))
++		return;
++	for (i = 0; i < adev->sdma.num_instances; i++)
++		sdma_v5_0_ps5_snapshot(adev, i, phase);
++}
++
+ static void sdma_v5_0_init_golden_registers(struct amdgpu_device *adev)
+ {
+ 	switch (amdgpu_ip_version(adev, SDMA0_HWIP, 0)) {
+@@ -660,7 +781,14 @@
+ 
+ 	inst_mask = GENMASK(adev->sdma.num_instances - 1, 0);
+ 	if (!enable) {
+-		sdma_v5_0_gfx_stop(adev, 1 << inst_mask);
++		u32 stop_mask = 1 << inst_mask;
++
++		if (ps5_sdma_fix_stop_mask && sdma_v5_0_ps5_target(adev))
++			stop_mask = inst_mask;
++		if (ps5_sdma_trace && sdma_v5_0_ps5_target(adev))
++			dev_info(adev->dev, "ps5-pm-sdma: stop mask=%#x expected=%#x\n",
++				 stop_mask, inst_mask);
++		sdma_v5_0_gfx_stop(adev, stop_mask);
+ 		sdma_v5_0_rlc_stop(adev);
+ 	}
+ 
+@@ -834,6 +962,8 @@
+ 		sdma_v5_0_enable(adev, true);
+ 	}
+ 
++	sdma_v5_0_ps5_snapshot(adev, i, "ring-programmed");
++	oberon_sdma_vm_snapshot(adev, i, restore ? "restored" : "initial");
+ 	return amdgpu_ring_test_helper(ring);
+ }
+ 
+@@ -1056,6 +1186,14 @@
+ 	if (i >= adev->usec_timeout)
+ 		r = -ETIMEDOUT;
+ 
++	if (ps5_sdma_trace && sdma_v5_0_ps5_target(adev)) {
++		dev_info(adev->dev,
++			 "ps5-pm-sdma: test %s result=%d polls=%u limit=%u wb_slot=%u wb_gpu=%016llx wb=%08x expected=deadbeef\n",
++			 ring->name, r, i, (unsigned int)adev->usec_timeout,
++			 index, (unsigned long long)gpu_addr, tmp);
++		sdma_v5_0_ps5_snapshot(adev, ring->me, "ring-tested");
++	}
++
+ 	amdgpu_wb_free(adev, index);
+ 
+ 	return r;
+@@ -1329,7 +1467,7 @@
+ static int sdma_v5_0_soft_reset_engine(struct amdgpu_device *adev, u32 instance_id)
+ {
+ 	u32 grbm_soft_reset;
+-	u32 tmp;
++	u32 tmp, asserted;
+ 
+ 	grbm_soft_reset = REG_SET_FIELD(0,
+ 					GRBM_SOFT_RESET, SOFT_RESET_SDMA0,
+@@ -1342,11 +1480,16 @@
+ 	WREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET, tmp);
+ 	tmp = RREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET);
+ 
++	asserted = tmp;
+ 	udelay(50);
+ 
+ 	tmp &= ~grbm_soft_reset;
+ 	WREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET, tmp);
+ 	tmp = RREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET);
++	if (amdgpu_oberon_vm_research_enabled(adev))
++		dev_info(adev->dev,
++			 "ps5-sdma-vm: engine=%u reset_mask=%08x asserted_readback=%08x deasserted_readback=%08x\n",
++			 instance_id, grbm_soft_reset, asserted, tmp);
+ 	return 0;
+ }
+ 
+@@ -1499,12 +1642,40 @@
+ 
+ static int sdma_v5_0_suspend(struct amdgpu_ip_block *ip_block)
+ {
+-	return sdma_v5_0_hw_fini(ip_block);
++	struct amdgpu_device *adev = ip_block->adev;
++	int r;
++
++	sdma_v5_0_ps5_snapshot_all(adev, "suspend-before");
++	r = sdma_v5_0_hw_fini(ip_block);
++	if (!r)
++		sdma_v5_0_ps5_snapshot_all(adev, "suspend-after");
++	return r;
+ }
+ 
+ static int sdma_v5_0_resume(struct amdgpu_ip_block *ip_block)
+ {
+-	return sdma_v5_0_hw_init(ip_block);
++	struct amdgpu_device *adev = ip_block->adev;
++	int i, r;
++
++	sdma_v5_0_ps5_snapshot_all(adev, "resume-before");
++	/* Reuse the existing PS5 early-init engine reset, before reloading
++	 * direct-loaded microcode. Never perform a full ASIC reset here.
++	 */
++	if (ps5_sdma_resume_reset && sdma_v5_0_ps5_target(adev) &&
++	    adev->in_suspend && !adev->in_runpm && !amdgpu_in_reset(adev) &&
++	    adev->firmware.load_type == AMDGPU_FW_LOAD_DIRECT) {
++		dev_info(adev->dev, "ps5-pm-sdma: opt-in resume engine reset\n");
++		for (i = 0; i < adev->sdma.num_instances; i++) {
++			r = sdma_v5_0_soft_reset_engine(adev, i);
++			if (r)
++				return r;
++		}
++		sdma_v5_0_ps5_snapshot_all(adev, "resume-after-reset");
++	}
++	r = sdma_v5_0_hw_init(ip_block);
++	if (ps5_sdma_trace && sdma_v5_0_ps5_target(adev))
++		dev_info(adev->dev, "ps5-pm-sdma: resume result=%d\n", r);
++	return r;
+ }
+ 
+ static bool sdma_v5_0_is_idle(struct amdgpu_ip_block *ip_block)
+@@ -1571,7 +1742,7 @@
+ 
+ static int sdma_v5_0_stop_queue(struct amdgpu_ring *ring)
+ {
+-	u32 f32_cntl, freeze, cntl, stat1_reg;
++	u32 f32_cntl, freeze, cntl, stat1_reg = 0;
+ 	struct amdgpu_device *adev = ring->adev;
+ 	int i, j, r = 0;
+ 
+@@ -1580,6 +1751,7 @@
+ 
+ 	i = ring->me;
+ 	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	oberon_sdma_vm_snapshot(adev, i, "pre_stop");
+ 
+ 	/* stop queue */
+ 	sdma_v5_0_gfx_stop(adev, 1 << i);
+@@ -1614,6 +1786,13 @@
+ 	cntl = REG_SET_FIELD(cntl, SDMA0_CNTL, UTC_L1_ENABLE, 0);
+ 	WREG32(sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_CNTL), cntl);
+ err0:
++	if (amdgpu_oberon_vm_research_enabled(adev)) {
++		dev_info(adev->dev,
++			 "ps5-sdma-vm: engine=%d freeze=%08x frozen=%u polls=%d idle_checked=%u idle_status=%08x ret=%d\n",
++			 i, freeze, (unsigned int)REG_GET_FIELD(freeze, SDMA0_FREEZE, FROZEN),
++			 j, (unsigned int)(j == adev->usec_timeout), stat1_reg, r);
++		oberon_sdma_vm_snapshot(adev, i, "post_stop");
++	}
+ 	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
+ 	return r;
+ }
+@@ -1626,6 +1805,7 @@
+ 	int r;
+ 
+ 	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	oberon_sdma_vm_snapshot(adev, inst_id, "post_reset_pre_restore");
+ 	/* unfreeze*/
+ 	freeze = RREG32(sdma_v5_0_get_reg_offset(adev, inst_id, mmSDMA0_FREEZE));
+ 	freeze = REG_SET_FIELD(freeze, SDMA0_FREEZE, FREEZE, 0);
+@@ -1822,6 +2002,65 @@
+ 	}
+ }
+ 
++#ifdef CONFIG_X86_PS5
++/* Same bit polarities as the existing SDMA 5.0 callbacks. Keep the two
++ * features independent; never force the unselected control on this IP.
++ */
++static void sdma_v5_0_oberon_cg_update(struct amdgpu_device *adev, int i,
++				      const char *kind, u32 reg, u32 mask,
++				      bool gate, bool set)
++{
++	u32 before, target, after;
++
++	before = RREG32(reg);
++	if (before == U32_MAX) {
++		dev_warn(adev->dev, "ps5-sdma-cg: engine=%d kind=%s inaccessible before register, no write\n", i, kind);
++		return;
++	}
++	target = set ? before | mask : before & ~mask;
++	if (target != before)
++		WREG32(reg, target);
++	after = RREG32(reg);
++	dev_info(adev->dev, "ps5-sdma-cg: engine=%d kind=%s gate=%u before=%08x target=%08x after=%08x mask=%08x ok=%u\n",
++		 i, kind, (unsigned int)gate, before, target, after, mask,
++		 (unsigned int)(after != U32_MAX && (after & mask) == (target & mask)));
++}
++
++static void sdma_v5_0_oberon_clockgating(struct amdgpu_device *adev, bool gate)
++{
++	const u32 clk_mask = SDMA0_CLK_CTRL__SOFT_OVERRIDE7_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE6_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE5_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE4_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE3_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE2_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE1_MASK |
++		SDMA0_CLK_CTRL__SOFT_OVERRIDE0_MASK;
++	int i;
++
++	if (!amdgpu_is_oberon_research_device(adev) ||
++	    adev->pdev->revision != 0 || ps5_mp1_uses_viola_fw() ||
++	    adev->no_hw_access || adev->sdma.num_instances != 2)
++		return;
++
++	for (i = 0; i < adev->sdma.num_instances; i++) {
++		/* On exit from gating, remove the light sleep permission first. */
++		if (!gate && (adev->cg_flags & AMD_CG_SUPPORT_SDMA_LS))
++			sdma_v5_0_oberon_cg_update(adev, i, "ls",
++				sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_POWER_CNTL),
++				SDMA0_POWER_CNTL__MEM_POWER_OVERRIDE_MASK, gate, false);
++		if (adev->cg_flags & AMD_CG_SUPPORT_SDMA_MGCG)
++			sdma_v5_0_oberon_cg_update(adev, i, "mgcg",
++				sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_CLK_CTRL),
++				clk_mask, gate, !gate);
++		if (gate && (adev->cg_flags & AMD_CG_SUPPORT_SDMA_LS))
++			sdma_v5_0_oberon_cg_update(adev, i, "ls",
++				sdma_v5_0_get_reg_offset(adev, i, mmSDMA0_POWER_CNTL),
++				SDMA0_POWER_CNTL__MEM_POWER_OVERRIDE_MASK, gate, true);
++	}
++}
++#endif
++
+ static int sdma_v5_0_set_clockgating_state(struct amdgpu_ip_block *ip_block,
+ 					   enum amd_clockgating_state state)
+ {
+@@ -1831,6 +2070,11 @@
+ 		return 0;
+ 
+ 	switch (amdgpu_ip_version(adev, SDMA0_HWIP, 0)) {
++#ifdef CONFIG_X86_PS5
++	case IP_VERSION(5, 0, 1):
++		sdma_v5_0_oberon_clockgating(adev, state == AMD_CG_STATE_GATE);
++		break;
++#endif
+ 	case IP_VERSION(5, 0, 0):
+ 	case IP_VERSION(5, 0, 2):
+ 	case IP_VERSION(5, 0, 5):

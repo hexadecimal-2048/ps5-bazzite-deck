@@ -1,0 +1,872 @@
+diff --git a/drivers/ps5/gpufreq.c b/drivers/ps5/gpufreq.c
+index 8d4e98f9ce25..3df819b105b7 100644
+--- a/drivers/ps5/gpufreq.c
++++ b/drivers/ps5/gpufreq.c
+@@ -2,6 +2,9 @@
+ /* PS5 GPU clock via SMU RequestGfxclk on amdgpu's busy time, capped to hold the SoC at temp_limit. */
+ 
+ #include <linux/devfreq.h>
++#include <linux/hwmon.h>
++#include <linux/jiffies.h>
++#include <linux/pm_runtime.h>
+ #include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/pci.h>
+@@ -61,6 +64,283 @@
+ module_param_cb(temp_limit, &temp_limit_ops, &temp_limit, 0644);
+ MODULE_PARM_DESC(temp_limit, "Hottest SoC temperature allowed, in C (50-95, default 85)");
+ 
++/* Register an additional standard hwmon device only by explicit boot opt-in. */
++static bool oberon_hwmon;
++module_param(oberon_hwmon, bool, 0444);
++MODULE_PARM_DESC(oberon_hwmon, "Expose Oberon firmware GFXCLK via platform hwmon (opt-in)");
++
++static bool oberon_soc_hwmon;
++module_param(oberon_soc_hwmon, bool, 0444);
++MODULE_PARM_DESC(oberon_soc_hwmon,
++		 "Opt-in live SoC clock readback on original Oberon with verified firmware identity");
++
++static bool oberon_df_telemetry;
++module_param(oberon_df_telemetry, bool, 0444);
++MODULE_PARM_DESC(oberon_df_telemetry,
++		 "Opt-in DF state and nominal clock profiles on known original Oberon firmware");
++
++static bool oberon_rail_hwmon;
++module_param(oberon_rail_hwmon, bool, 0444);
++MODULE_PARM_DESC(oberon_rail_hwmon,
++		 "Opt-in paired raw firmware rail values (units unverified; no hwmon voltage ABI)");
++
++static ssize_t clock_state_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
++	ssize_t n;
++
++	mutex_lock(&gf->lock);
++	n = sysfs_emit(buf, "target_hz=%lu thermal_limit_mhz=%d submitted_mhz=%d stopped=%u submitted_valid=%u\n",
++		       gf->want, gf->limit, READ_ONCE(gf->mhz), (unsigned int)gf->stopped,
++		       (unsigned int)(gf->mhz != 0));
++	mutex_unlock(&gf->lock);
++	return n;
++}
++static DEVICE_ATTR_RO(clock_state);
++
++/* Software capability inventory and cached firmware identity.
++ * Reading this attribute sends no firmware messages.
++ */
++static ssize_t pm_capabilities_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct pci_dev *gpu = to_pci_dev(dev->parent);
++	char version[16], discovered[PS5_OBERON_CANDIDATE_COUNT][16];
++	u32 raw;
++	int ret, i;
++
++	if (gpu->vendor != PCI_VENDOR_ID_ATI || gpu->device != 0x13fb ||
++	    ps5_mp1_uses_viola_fw())
++		return -EOPNOTSUPP;
++	ret = ps5_oberon_pm_cached_version(&raw);
++	if (!ret)
++		scnprintf(version, sizeof(version), "0x%08x", raw);
++	else
++		scnprintf(version, sizeof(version), "%s", ret == -EIO ? "failed" : "unknown");
++	for (i = 0; i < PS5_OBERON_CANDIDATE_COUNT; i++) {
++		ret = ps5_oberon_pm_cached_candidate(i, &raw);
++		if (!ret)
++			scnprintf(discovered[i], sizeof(discovered[i]), "0x%08x", raw);
++		else
++			scnprintf(discovered[i], sizeof(discovered[i]), "unknown");
++	}
++	return sysfs_emit(buf,
++		"backend=oberon pci=%04x:%04x revision=%02x firmware_path=non_viola smu_version=%s\n"
++		"gfxclk=implemented cpu_pstate=raw_research df_pstate=raw_research rails=raw_pair_opt_in\n"
++		"rail_units=unverified rail_sampling=sequential power=unverified current=unverified limiter=unverified firmware_features=unknown\n"
++		"feature_arg0_probe=disabled_r16_rejection metrics_table=unverified\n"
++		"soc_clock_live=%s\n"
++		"df_state_live=%s df_clock_semantics=nominal_profile_not_measured\n"
++		"interface_version_raw=%s soc_clock_snapshot_raw=%s active_wgp_snapshot_raw=%s feature_arg0_snapshot_raw=%s\n",
++		(unsigned int)gpu->vendor, (unsigned int)gpu->device,
++		(unsigned int)gpu->revision, version,
++		oberon_soc_hwmon && gpu->revision == 0 ? "opt_in_identity_gated" : "disabled",
++		oberon_df_telemetry && gpu->revision == 0 ? "opt_in_identity_gated" : "disabled",
++		discovered[PS5_OBERON_CANDIDATE_INTERFACE],
++		discovered[PS5_OBERON_CANDIDATE_SOC_CLOCK],
++		discovered[PS5_OBERON_CANDIDATE_ACTIVE_WGP],
++		discovered[PS5_OBERON_CANDIDATE_FEATURES_ARG0]);
++}
++static DEVICE_ATTR_RO(pm_capabilities);
++
++static struct attribute *oberon_clock_attrs[] = {
++	&dev_attr_clock_state.attr,
++	&dev_attr_pm_capabilities.attr,
++	NULL,
++};
++static const struct attribute_group oberon_clock_group = {
++	.attrs = oberon_clock_attrs,
++};
++
++/* All platform telemetry uses the same non-waking runtime-PM guard.
++ * The caller still owns hardware identity checks and sysfs formatting.
++ */
++static int oberon_telemetry_get(struct device *gpu, bool *runtime_ref)
++{
++	int ret;
++
++	*runtime_ref = false;
++	if (!pm_runtime_enabled(gpu))
++		return 0;
++	ret = pm_runtime_get_if_active(gpu);
++	if (ret <= 0)
++		return ret ?: -EAGAIN;
++	*runtime_ref = true;
++	return 0;
++}
++
++static void oberon_telemetry_put(struct device *gpu, bool runtime_ref)
++{
++	if (runtime_ref)
++		pm_runtime_put_autosuspend(gpu);
++}
++
++/* Keep experimental DF state independent of standard clock and hwmon
++ * registration. The nominal profiles are not frequency measurements.
++ */
++static ssize_t df_state_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct device *gpu = dev->parent;
++	struct pci_dev *pdev = to_pci_dev(gpu);
++	bool runtime_ref = false;
++	u32 raw;
++	int ret;
++
++	if (!oberon_df_telemetry || pdev->vendor != PCI_VENDOR_ID_ATI ||
++	    pdev->device != 0x13fb || pdev->revision != 0 ||
++	    ps5_mp1_uses_viola_fw())
++		return -EOPNOTSUPP;
++	ret = oberon_telemetry_get(gpu, &runtime_ref);
++	if (ret)
++		return ret;
++	ret = ps5_oberon_pm_read_df(&raw);
++	if (!ret) {
++		if (raw == 3)
++			ret = sysfs_emit(buf, "df_pstate_raw=0x%08x fclk_profile_mhz=1200 uclk_profile_mhz=875\n", raw);
++		else if (raw == 2)
++			ret = sysfs_emit(buf, "df_pstate_raw=0x%08x fclk_profile_mhz=750 uclk_profile_mhz=425\n", raw);
++		else
++			ret = sysfs_emit(buf, "df_pstate_raw=0x%08x fclk_profile_mhz=unknown uclk_profile_mhz=unknown\n", raw);
++	}
++	oberon_telemetry_put(gpu, runtime_ref);
++	return ret;
++}
++static DEVICE_ATTR(df_state, 0400, df_state_show, NULL);
++static struct attribute *oberon_df_attrs[] = {
++	&dev_attr_df_state.attr,
++	NULL,
++};
++static const struct attribute_group oberon_df_group = {
++	.name = "oberon_df",
++	.attrs = oberon_df_attrs,
++};
++
++/* Do not publish uncalibrated values as standard hwmon voltages. */
++static ssize_t rail_pair_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct device *gpu = dev->parent;
++	struct pci_dev *pdev = to_pci_dev(gpu);
++	struct ps5_oberon_rail_pair pair;
++	bool runtime_ref = false;
++	int ret;
++
++	if (!oberon_rail_hwmon || pdev->vendor != PCI_VENDOR_ID_ATI ||
++	    pdev->device != 0x13fb || pdev->revision != 0 ||
++	    ps5_mp1_uses_viola_fw())
++		return -EOPNOTSUPP;
++	ret = oberon_telemetry_get(gpu, &runtime_ref);
++	if (ret)
++		return ret;
++	ret = ps5_oberon_pm_read_rails(&pair);
++	if (!ret)
++		ret = sysfs_emit(buf, "cpu_rail_raw=%u gpu_rail_raw=%u start_ns=%llu end_ns=%llu\n",
++				 pair.cpu, pair.gpu, pair.start_ns, pair.end_ns);
++	oberon_telemetry_put(gpu, runtime_ref);
++	return ret;
++}
++static DEVICE_ATTR(rail_pair, 0400, rail_pair_show, NULL);
++static struct attribute *oberon_electrical_attrs[] = {
++	&dev_attr_rail_pair.attr,
++	NULL,
++};
++static const struct attribute_group oberon_electrical_group = {
++	.name = "oberon_electrical",
++	.attrs = oberon_electrical_attrs,
++};
++
++#if IS_REACHABLE(CONFIG_HWMON)
++static ssize_t freq1_input_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
++	struct device *gpu = gf->dev->parent;
++	u32 mhz;
++	int ret = 0;
++	bool runtime_ref = false;
++
++	/* Do not wake a runtime-suspended GPU solely for telemetry. */
++	ret = oberon_telemetry_get(gpu, &runtime_ref);
++	if (ret)
++		return ret;
++	ret = ps5_oberon_pm_read(PS5_OBERON_PM_GFXCLK_MHZ, &mhz);
++	if (!ret)
++		ret = sysfs_emit(buf, "%llu\n", (u64)mhz * HZ_PER_MHZ);
++	oberon_telemetry_put(gpu, runtime_ref);
++	return ret;
++}
++static DEVICE_ATTR_RO(freq1_input);
++
++static ssize_t freq1_label_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "gfxclk_firmware\n");
++}
++static DEVICE_ATTR_RO(freq1_label);
++
++static ssize_t freq2_input_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct ps5_gpufreq *gf = dev_get_drvdata(dev);
++	struct device *gpu = gf->dev->parent;
++	bool runtime_ref = false;
++	u32 mhz;
++	int ret;
++
++	if (!oberon_soc_hwmon || to_pci_dev(gpu)->revision != 0)
++		return -EOPNOTSUPP;
++	ret = oberon_telemetry_get(gpu, &runtime_ref);
++	if (ret)
++		return ret;
++	ret = ps5_oberon_pm_read_socclk(&mhz);
++	if (!ret)
++		ret = sysfs_emit(buf, "%llu\n", (u64)mhz * HZ_PER_MHZ);
++	oberon_telemetry_put(gpu, runtime_ref);
++	return ret;
++}
++static DEVICE_ATTR_RO(freq2_input);
++
++static ssize_t freq2_label_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "socclk_fw_candidate\n");
++}
++static DEVICE_ATTR_RO(freq2_label);
++
++static struct attribute *oberon_hwmon_attrs[] = {
++	&dev_attr_freq1_input.attr,
++	&dev_attr_freq1_label.attr,
++	&dev_attr_freq2_input.attr,
++	&dev_attr_freq2_label.attr,
++	NULL,
++};
++static umode_t oberon_hwmon_visible(struct kobject *kobj,
++				   struct attribute *attr, int n)
++{
++	if (attr == &dev_attr_freq2_input.attr || attr == &dev_attr_freq2_label.attr) {
++		struct device *dev = kobj_to_dev(kobj);
++		struct ps5_gpufreq *gf = dev_get_drvdata(dev);
++
++		if (!oberon_soc_hwmon || !gf ||
++		    to_pci_dev(gf->dev->parent)->revision != 0 ||
++		    ps5_mp1_uses_viola_fw())
++			return 0;
++		return attr == &dev_attr_freq2_input.attr ? 0400 : attr->mode;
++	}
++	return attr->mode;
++}
++static const struct attribute_group oberon_hwmon_group = {
++	.attrs = oberon_hwmon_attrs,
++	.is_visible = oberon_hwmon_visible,
++};
++static const struct attribute_group *oberon_hwmon_groups[] = {
++	&oberon_hwmon_group,
++	NULL,
++};
++#endif
++
+ static struct devfreq_simple_ondemand_data ps5_gpufreq_ondemand = {
+ 	.upthreshold = 70,
+ 	.downdifferential = 15,
+@@ -294,6 +574,36 @@
+ 		return ret;
+ 	WRITE_ONCE(ps5_gpufreq_one, gf);
+ 
++	/* Only the original PS5 GPU; do not alter Viola or BC-250. */
++	if (to_pci_dev(dev->parent)->device == 0x13fb) {
++		ret = devm_device_add_group(dev, &oberon_clock_group);
++		if (ret)
++			dev_warn(dev, "clock_state registration failed: %d\n", ret);
++		if (oberon_df_telemetry && to_pci_dev(dev->parent)->revision == 0 &&
++		    !ps5_mp1_uses_viola_fw()) {
++			ret = devm_device_add_group(dev, &oberon_df_group);
++			if (ret)
++				dev_warn(dev, "Oberon DF registration failed: %d\n", ret);
++		}
++		if (oberon_rail_hwmon && to_pci_dev(dev->parent)->revision == 0 &&
++		    !ps5_mp1_uses_viola_fw()) {
++			ret = devm_device_add_group(dev, &oberon_electrical_group);
++			if (ret)
++				dev_warn(dev, "Oberon electrical registration failed: %d\n", ret);
++		}
++#if IS_REACHABLE(CONFIG_HWMON)
++		if (oberon_hwmon) {
++			struct device *hwmon;
++
++			hwmon = devm_hwmon_device_register_with_groups(dev,
++					"ps5_oberon", gf, oberon_hwmon_groups);
++			if (IS_ERR(hwmon))
++				dev_warn(dev, "Oberon hwmon registration failed: %ld\n",
++					 PTR_ERR(hwmon));
++		}
++#endif
++	}
++
+ 	dev_info(dev, "%u-%u MHz, now at %u MHz, limit %u C\n", PS5_GPU_MIN_MHZ,
+ 		 max_mhz, mhz, temp_limit);
+ 	return 0;
+@@ -307,6 +617,7 @@
+ 	mutex_lock(&gf->lock);
+ 	gf->mhz = 0;
+ 	mutex_unlock(&gf->lock);
++	ps5_oberon_pm_invalidate();
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/pm/amdgpu_pm.c b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+index aa55a83474a1..e62cc04c5314 100644
+--- a/drivers/gpu/drm/amd/pm/amdgpu_pm.c
++++ b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+@@ -28,8 +28,20 @@
+ #include "amdgpu_pm.h"
+ #include "amdgpu_dpm.h"
+ #include "atom.h"
++#include "amdgpu_reset.h"
++#include "gc/gc_10_1_0_offset.h"
++#include "gc/gc_10_1_0_sh_mask.h"
++#include "vcn/vcn_2_0_0_offset.h"
++#include "vcn/vcn_2_0_0_sh_mask.h"
++#include "soc15.h"
++#include "soc15_common.h"
++#include <drm/drm_drv.h>
+ #include <linux/pci.h>
+ #include <linux/hwmon.h>
++#include <linux/moduleparam.h>
++#ifdef CONFIG_X86_PS5
++#include <linux/ps5.h>
++#endif
+ #include <linux/hwmon-sysfs.h>
+ #include <linux/nospec.h>
+ #include <linux/pm_runtime.h>
+@@ -4741,6 +4753,166 @@
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_X86_PS5
++/* Read-only clock reporting, deliberately independent of SMU/DPM lifecycle. */
++static bool oberon_readonly_hwmon;
++module_param(oberon_readonly_hwmon, bool, 0444);
++MODULE_PARM_DESC(oberon_readonly_hwmon, "Expose validated Oberon GFXCLK in AMDGPU hwmon without DPM");
++
++bool amdgpu_oberon_hwmon_match(struct amdgpu_device *adev)
++{
++	return oberon_readonly_hwmon && !adev->pm.dpm_enabled &&
++	       amdgpu_is_oberon_research_device(adev);
++}
++
++static ssize_t oberon_hwmon_sclk_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct amdgpu_device *adev = dev_get_drvdata(dev);
++	bool runtime_ref = false;
++	u32 mhz;
++	int ret, idx;
++
++	if (!drm_dev_enter(adev_to_drm(adev), &idx))
++		return -ENODEV;
++	if (!adev->reset_domain || !down_read_trylock(&adev->reset_domain->sem)) {
++		ret = -EBUSY;
++		goto out_dev;
++	}
++	ret = amdgpu_pm_dev_state_check(adev, false);
++	if (ret)
++		goto out_reset;
++	if (amdgpu_device_skip_hw_access(adev)) {
++		ret = -EIO;
++		goto out_reset;
++	}
++	if (pm_runtime_enabled(adev->dev)) {
++		ret = pm_runtime_get_if_active(adev->dev);
++		if (ret <= 0) {
++			ret = ret ?: -EAGAIN;
++			goto out_reset;
++		}
++		runtime_ref = true;
++	}
++	ret = ps5_oberon_pm_read(PS5_OBERON_PM_GFXCLK_MHZ, &mhz);
++	if (!ret)
++		ret = sysfs_emit(buf, "%llu\n", (u64)mhz * HZ_PER_MHZ);
++out_reset:
++	up_read(&adev->reset_domain->sem);
++	if (runtime_ref)
++		pm_runtime_put_autosuspend(adev->dev);
++out_dev:
++	drm_dev_exit(idx);
++	return ret;
++}
++
++/* Software fence occupancy, not SMU IP-core utilization. Independent opt-in. */
++static bool oberon_busy_percent;
++module_param(oberon_busy_percent, bool, 0444);
++MODULE_PARM_DESC(oberon_busy_percent, "Use PM-owned PS5 fence-based GPU load on original Oberon (opt-in)");
++
++/* One shared ownership predicate for DM and the restricted PM path. */
++bool amdgpu_oberon_busy_match(struct amdgpu_device *adev)
++{
++	return oberon_busy_percent && amdgpu_oberon_hwmon_match(adev) &&
++	       adev->pdev->revision == 0 && !ps5_mp1_uses_viola_fw();
++}
++
++static ssize_t oberon_busy_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct drm_device *ddev = dev_get_drvdata(dev);
++	struct amdgpu_device *adev;
++	bool runtime_ref = false;
++	int ret, idx;
++
++	if (!ddev)
++		return -ENODEV;
++	adev = drm_to_adev(ddev);
++	if (!drm_dev_enter(adev_to_drm(adev), &idx))
++		return -ENODEV;
++	if (!adev->reset_domain || !down_read_trylock(&adev->reset_domain->sem)) {
++		ret = -EBUSY;
++		goto out_dev;
++	}
++	ret = amdgpu_pm_dev_state_check(adev, false);
++	if (ret)
++		goto out_reset;
++	if (amdgpu_device_skip_hw_access(adev)) {
++		ret = -EIO;
++		goto out_reset;
++	}
++	if (pm_runtime_enabled(adev->dev)) {
++		ret = pm_runtime_get_if_active(adev->dev);
++		if (ret <= 0) {
++			ret = ret ?: -EAGAIN;
++			goto out_reset;
++		}
++		runtime_ref = true;
++	}
++	ret = sysfs_emit(buf, "%u\n", amdgpu_fence_ps5_busy_percent(adev));
++out_reset:
++	up_read(&adev->reset_domain->sem);
++	if (runtime_ref)
++		pm_runtime_put_autosuspend(adev->dev);
++out_dev:
++	drm_dev_exit(idx);
++	return ret;
++}
++
++static ssize_t oberon_busy_source_show(struct device *dev,
++                                        struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "ps5_fence_window\n");
++}
++
++static struct device_attribute oberon_busy_attr =
++	__ATTR(gpu_busy_percent, 0444, oberon_busy_show, NULL);
++static struct device_attribute oberon_busy_source_attr =
++	__ATTR(gpu_busy_percent_source, 0444, oberon_busy_source_show, NULL);
++static struct attribute *oberon_busy_attrs[] = {
++	&oberon_busy_attr.attr,
++	&oberon_busy_source_attr.attr,
++	NULL,
++};
++static const struct attribute_group oberon_busy_group = {
++	.attrs = oberon_busy_attrs,
++};
++
++static struct device_attribute oberon_hwmon_freq_input =
++	__ATTR(freq1_input, 0444, oberon_hwmon_sclk_show, NULL);
++static struct device_attribute oberon_hwmon_freq_label =
++	__ATTR(freq1_label, 0444, amdgpu_hwmon_show_sclk_label, NULL);
++/* Same SoC Tctl sensor and edge label as the original PS5 DM hwmon. */
++static ssize_t oberon_hwmon_temp_show(struct device *dev,
++                                     struct device_attribute *attr, char *buf)
++{
++	int temp, ret;
++
++	ret = ps5_soc_temp(&temp);
++	return ret ? ret : sysfs_emit(buf, "%d\n", temp);
++}
++
++static ssize_t oberon_hwmon_temp_label_show(struct device *dev,
++                                           struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "edge\n");
++}
++
++static struct device_attribute oberon_hwmon_temp_input =
++	__ATTR(temp1_input, 0444, oberon_hwmon_temp_show, NULL);
++static struct device_attribute oberon_hwmon_temp_label =
++	__ATTR(temp1_label, 0444, oberon_hwmon_temp_label_show, NULL);
++static struct attribute *oberon_hwmon_attrs[] = {
++	&oberon_hwmon_temp_input.attr,
++	&oberon_hwmon_temp_label.attr,
++	&oberon_hwmon_freq_input.attr,
++	&oberon_hwmon_freq_label.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(oberon_hwmon);
++#endif
++
+ int amdgpu_pm_sysfs_init(struct amdgpu_device *adev)
+ {
+ 	enum amdgpu_sriov_vf_mode mode;
+@@ -4753,8 +4925,30 @@
+ 
+ 	INIT_LIST_HEAD(&adev->pm.pm_attr_list);
+ 
+-	if (adev->pm.dpm_enabled == 0)
++	if (adev->pm.dpm_enabled == 0) {
++#ifdef CONFIG_X86_PS5
++		if (amdgpu_oberon_hwmon_match(adev)) {
++			adev->pm.int_hwmon_dev = hwmon_device_register_with_groups(adev->dev,
++					DRIVER_NAME, adev, oberon_hwmon_groups);
++			if (IS_ERR(adev->pm.int_hwmon_dev)) {
++				ret = PTR_ERR(adev->pm.int_hwmon_dev);
++				adev->pm.int_hwmon_dev = NULL;
++				return ret;
++			}
++			/* DM skips the legacy attribute for this same opt-in. */
++			adev->pm.oberon_busy_sysfs_initialized = false;
++			if (amdgpu_oberon_busy_match(adev)) {
++				ret = sysfs_create_group(&adev->dev->kobj, &oberon_busy_group);
++				if (ret)
++					dev_warn(adev->dev, "Oberon: optional busy group registration failed (%d)\n", ret);
++				else
++					adev->pm.oberon_busy_sysfs_initialized = true;
++			}
++			adev->pm.sysfs_initialized = true;
++		}
++#endif
+ 		return 0;
++	}
+ 
+ 	mode = amdgpu_virt_get_sriov_vf_mode(adev);
+ 
+@@ -4852,6 +5046,21 @@
+ 
+ void amdgpu_pm_sysfs_fini(struct amdgpu_device *adev)
+ {
++#ifdef CONFIG_X86_PS5
++	/* Tear down only files actually registered by this owner. */
++	if (adev->pm.oberon_busy_sysfs_initialized) {
++		sysfs_remove_group(&adev->dev->kobj, &oberon_busy_group);
++		adev->pm.oberon_busy_sysfs_initialized = false;
++	}
++	/* This branch did not initialise overdrive or DPM sysfs groups. */
++	if (amdgpu_oberon_hwmon_match(adev)) {
++		if (adev->pm.int_hwmon_dev)
++			hwmon_device_unregister(adev->pm.int_hwmon_dev);
++		adev->pm.int_hwmon_dev = NULL;
++		adev->pm.sysfs_initialized = false;
++		return;
++	}
++#endif
+ 	amdgpu_od_set_fini(adev);
+ 
+ 	if (adev->pm.int_hwmon_dev)
+@@ -5061,6 +5270,11 @@
+ 	}
+ 
+ 	amdgpu_device_ip_get_clockgating_state(adev, &flags);
++#ifdef CONFIG_X86_PS5
++	if (amdgpu_is_oberon_research_device(adev) &&
++	    adev->pdev->revision == 0 && !amdgpu_ps5_viola_fw(adev))
++		seq_puts(m, "GFX/RLC clock gating: unverified (GFX readback omitted; Off below is not physical state)\n");
++#endif
+ 
+ 	seq_printf(m, "Clock Gating Flags Mask: 0x%llx\n", flags);
+ 	amdgpu_parse_cg_state(m, flags);
+@@ -5074,6 +5288,241 @@
+ 
+ DEFINE_SHOW_ATTRIBUTE(amdgpu_debugfs_pm_info);
+ 
++/* Experimental read-only snapshots. No generic SMU or gating state changes. */
++static int oberon_cg_begin(struct amdgpu_device *adev,
++			   enum amd_ip_block_type type, int *idx,
++			   bool *runtime_ref)
++{
++	struct amdgpu_ip_block *block;
++	int ret;
++
++	*runtime_ref = false;
++	if (adev->pdev->device != 0x13fb || amdgpu_sriov_vf(adev) ||
++	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 1, 3))
++		return -ENODEV;
++	if (!drm_dev_enter(adev_to_drm(adev), idx))
++		return -ENODEV;
++	if (!down_read_trylock(&adev->reset_domain->sem)) {
++		ret = -EBUSY;
++		goto out_dev;
++	}
++	ret = amdgpu_pm_dev_state_check(adev, false);
++	if (ret)
++		goto out_reset;
++	if (amdgpu_device_skip_hw_access(adev)) {
++		ret = -EIO;
++		goto out_reset;
++	}
++	block = amdgpu_device_ip_get_ip_block(adev, type);
++	if (!block || !block->status.valid || !block->status.hw) {
++		ret = -ENODEV;
++		goto out_reset;
++	}
++	if (pm_runtime_enabled(adev->dev)) {
++		ret = pm_runtime_get_if_active(adev->dev);
++		if (ret <= 0) {
++			if (!ret)
++				ret = -EAGAIN;
++			goto out_reset;
++		}
++		*runtime_ref = true;
++	}
++	return 0;
++out_reset:
++	up_read(&adev->reset_domain->sem);
++out_dev:
++	drm_dev_exit(*idx);
++	return ret;
++}
++
++static void oberon_cg_end(struct amdgpu_device *adev, int idx, bool runtime_ref)
++{
++	up_read(&adev->reset_domain->sem);
++	if (runtime_ref)
++		pm_runtime_put_autosuspend(adev->dev);
++	drm_dev_exit(idx);
++}
++
++/* Fixed GFX comparison. RLC reads are not proof of direct MMIO access.
++ * A KIQ completion is proof of command completion, not register validity.
++ * Stop immediately on a failed control or inconclusive KIQ value.
++ */
++static int oberon_gfx_pair(struct seq_file *m, struct amdgpu_device *adev,
++			   const char *name, u32 reg, u32 rlc, bool control, u32 *kiq)
++{
++	int ret;
++
++	seq_printf(m, "%s rlc=0x%08x", name, rlc);
++	if (control && rlc == ~0U) {
++		seq_puts(m, " control_rlc_invalid\nsnapshot=inconclusive\n");
++		return -EIO;
++	}
++	ret = amdgpu_kiq_rreg_checked(adev, reg, kiq);
++	if (ret) {
++		seq_printf(m, " kiq_status=%d\nsnapshot=error\n", ret);
++		return ret;
++	}
++	seq_printf(m, " kiq=0x%08x kiq_status=0\n", *kiq);
++	if (*kiq == ~0U) {
++		seq_puts(m, "completed_all_ones=1\nsnapshot=inconclusive\n");
++		return -EIO;
++	}
++	return 0;
++}
++
++static int oberon_gfx_cg_show(struct seq_file *m, void *unused)
++{
++	struct amdgpu_device *adev = m->private;
++	u32 control, override, cgls, rlc, cp, cgls3d;
++	bool runtime_ref;
++	int idx, ret;
++
++	ret = oberon_cg_begin(adev, AMD_IP_BLOCK_TYPE_GFX, &idx, &runtime_ref);
++	if (ret)
++		return ret;
++	seq_printf(m, "advertised_cg_flags=0x%016llx advertised_pg_flags=0x%08x\n",
++		   (unsigned long long)adev->cg_flags, adev->pg_flags);
++	/* GRBM_STATUS is volatile; do not require identical values. */
++#define OBERON_PAIR(reg, ctrl, outval) \
++	oberon_gfx_pair(m, adev, #reg, SOC15_REG_OFFSET(GC, 0, mm##reg), \
++			RREG32_SOC15(GC, 0, mm##reg), ctrl, &(outval))
++	if (OBERON_PAIR(GRBM_STATUS, true, control) ||
++	    OBERON_PAIR(RLC_CGTT_MGCG_OVERRIDE, false, override) ||
++	    OBERON_PAIR(RLC_CGCG_CGLS_CTRL, false, cgls) ||
++	    OBERON_PAIR(RLC_MEM_SLP_CNTL, false, rlc) ||
++	    OBERON_PAIR(CP_MEM_SLP_CNTL, false, cp) ||
++	    OBERON_PAIR(RLC_CGCG_CGLS_CTRL_3D, false, cgls3d))
++		goto out;
++#undef OBERON_PAIR
++	seq_printf(m, "KIQ_decode FGCG_override_clear=%d MGCG_override_clear=%d CGCG_enable=%d CGLS_enable=%d RLC_LS_enable=%d CP_LS_enable=%d CGCG_3D_enable=%d CGLS_3D_enable=%d\n",
++		   !(override & RLC_CGTT_MGCG_OVERRIDE__GFXIP_FGCG_OVERRIDE_MASK),
++		   !(override & RLC_CGTT_MGCG_OVERRIDE__GFXIP_MGCG_OVERRIDE_MASK),
++		   !!(cgls & RLC_CGCG_CGLS_CTRL__CGCG_EN_MASK),
++		   !!(cgls & RLC_CGCG_CGLS_CTRL__CGLS_EN_MASK),
++		   !!(rlc & RLC_MEM_SLP_CNTL__RLC_MEM_LS_EN_MASK),
++		   !!(cp & CP_MEM_SLP_CNTL__CP_MEM_LS_EN_MASK),
++		   !!(cgls3d & RLC_CGCG_CGLS_CTRL_3D__CGCG_EN_MASK),
++		   !!(cgls3d & RLC_CGCG_CGLS_CTRL_3D__CGLS_EN_MASK));
++	seq_puts(m, "snapshot=ok\n");
++out:
++	oberon_cg_end(adev, idx, runtime_ref);
++	/* Report partial results to userspace, which enforces the boot interlock. */
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(oberon_gfx_cg);
++
++/* Same normal-register offset calculation as sdma_v5_0_get_reg_offset().
++ * The only two selected registers are outside the HYP_DEC register range.
++ */
++static int oberon_sdma_cg_show(struct seq_file *m, void *unused)
++{
++	struct amdgpu_device *adev = m->private;
++	bool runtime_ref;
++	int idx, ret, i;
++	u32 base, clk, power;
++
++	ret = oberon_cg_begin(adev, AMD_IP_BLOCK_TYPE_SDMA, &idx, &runtime_ref);
++	if (ret)
++		return ret;
++	if (adev->sdma.num_instances != 2) {
++		ret = -ENODEV;
++		goto out;
++	}
++	/* Refuse to assume a different register layout for the two registers. */
++	if ((mmSDMA0_CLK_CTRL >= 0x5880 && mmSDMA0_CLK_CTRL <= 0x5893) ||
++	    (mmSDMA0_POWER_CNTL >= 0x5880 && mmSDMA0_POWER_CNTL <= 0x5893)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	for (i = 0; i < 2; i++) {
++		base = adev->reg_offset[GC_HWIP][0][0] + i * 0x600;
++		clk = RREG32(base + mmSDMA0_CLK_CTRL);
++		if (clk == ~0U) {
++			seq_printf(m, "sdma%d CLK_CTRL=0xffffffff\nsnapshot=inconclusive\n", i);
++			goto out;
++		}
++		power = RREG32(base + mmSDMA0_POWER_CNTL);
++		if (power == ~0U) {
++			seq_printf(m, "sdma%d POWER_CNTL=0xffffffff\nsnapshot=inconclusive\n", i);
++			goto out;
++		}
++		seq_printf(m, "sdma%d CLK_CTRL=0x%08x POWER_CNTL=0x%08x MEM_POWER_OVERRIDE=%d\n",
++			   i, clk, power, !!(power & SDMA0_POWER_CNTL__MEM_POWER_OVERRIDE_MASK));
++		seq_printf(m, "sdma%d SOFT_OVERRIDE[0..7]=%d%d%d%d%d%d%d%d\n", i,
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE0_MASK),
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE1_MASK),
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE2_MASK),
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE3_MASK),
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE4_MASK),
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE5_MASK),
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE6_MASK),
++			   !!(clk & SDMA0_CLK_CTRL__SOFT_OVERRIDE7_MASK));
++	}
++	seq_puts(m, "snapshot=ok\n");
++out:
++	oberon_cg_end(adev, idx, runtime_ref);
++	return ret;
++}
++DEFINE_SHOW_ATTRIBUTE(oberon_sdma_cg);
++
++/* Observe the existing VCN lifecycle. No wake, DPG pause or state change.
++ * vcn_pg_lock serializes with ring begin_use and the idle worker.
++ * Refuse DPG and inactive instances: gated registers may be inaccessible.
++ */
++static int oberon_vcn_cg_show(struct seq_file *m, void *unused)
++{
++	struct amdgpu_device *adev = m->private;
++	struct amdgpu_vcn_inst *vinst = &adev->vcn.inst[0];
++	bool runtime_ref;
++	u32 val;
++	int idx, ret;
++
++	ret = oberon_cg_begin(adev, AMD_IP_BLOCK_TYPE_VCN, &idx, &runtime_ref);
++	if (ret)
++		return ret;
++	if (amdgpu_ip_version(adev, VCN_HWIP, 0) != IP_VERSION(2, 0, 3) ||
++	    adev->vcn.num_vcn_inst != 1 || (adev->vcn.harvest_config & 1) ||
++	    (adev->pg_flags & AMD_PG_SUPPORT_VCN_DPG)) {
++		seq_puts(m, "snapshot=unsupported\n");
++		goto out;
++	}
++	if (!mutex_trylock(&vinst->vcn_pg_lock)) {
++		seq_puts(m, "snapshot=skipped_busy\n");
++		goto out;
++	}
++	seq_printf(m, "software_pg_state=%d ungated=%d submissions=%d advertised_pg_flags=0x%08x\n",
++		   vinst->cur_state, vinst->cur_state == AMD_PG_STATE_UNGATE,
++		   atomic_read(&vinst->total_submission_cnt), adev->pg_flags);
++	if (vinst->cur_state != AMD_PG_STATE_UNGATE) {
++		seq_puts(m, "snapshot=skipped_gated\n");
++		goto out_vcn;
++	}
++#define OBERON_VCN_READ(reg) do { \
++	val = RREG32_SOC15(VCN, 0, mm##reg); \
++	seq_printf(m, #reg "=0x%08x\n", val); \
++	if (val == ~0U) { \
++		seq_puts(m, "snapshot=inconclusive\n"); \
++		goto out_vcn; \
++	} \
++} while (0)
++	OBERON_VCN_READ(UVD_POWER_STATUS);
++	OBERON_VCN_READ(UVD_STATUS);
++	OBERON_VCN_READ(UVD_CGC_CTRL);
++	seq_printf(m, "DYN_CLOCK_MODE=%d\n", !!(val & UVD_CGC_CTRL__DYN_CLOCK_MODE_MASK));
++	OBERON_VCN_READ(UVD_CGC_GATE);
++	OBERON_VCN_READ(UVD_SUVD_CGC_CTRL);
++	OBERON_VCN_READ(UVD_SUVD_CGC_GATE);
++#undef OBERON_VCN_READ
++	seq_puts(m, "snapshot=ok\n");
++out_vcn:
++	mutex_unlock(&vinst->vcn_pg_lock);
++out:
++	oberon_cg_end(adev, idx, runtime_ref);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(oberon_vcn_cg);
++
++
+ /*
+  * amdgpu_pm_priv_buffer_read - Read memory region allocated to FW
+  *
+@@ -5116,6 +5565,16 @@
+ #if defined(CONFIG_DEBUG_FS)
+ 	struct drm_minor *minor = adev_to_drm(adev)->primary;
+ 	struct dentry *root = minor->debugfs_root;
++
++	/* These diagnostics must not depend on a registered SMU block. */
++	if (adev->pdev->device == 0x13fb && !amdgpu_sriov_vf(adev)) {
++		debugfs_create_file("oberon_gfx_cg", 0400, root, adev,
++				    &oberon_gfx_cg_fops);
++		debugfs_create_file("oberon_sdma_cg", 0400, root, adev,
++				    &oberon_sdma_cg_fops);
++		debugfs_create_file("oberon_vcn_cg", 0400, root, adev,
++				    &oberon_vcn_cg_fops);
++	}
+ 
+ 	if (!adev->pm.dpm_enabled)
+ 		return;
+diff --git a/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h b/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h
+index 3016f0d19f74..6fef3a15e885 100644
+--- a/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h
++++ b/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h
+@@ -349,6 +349,7 @@
+ 	/* dpm */
+ 	bool                    dpm_enabled;
+ 	bool                    sysfs_initialized;
++	bool                    oberon_busy_sysfs_initialized;
+ 	struct amdgpu_dpm       dpm;
+ 	const struct firmware	*fw;	/* SMC firmware */
+ 	uint32_t                fw_version;

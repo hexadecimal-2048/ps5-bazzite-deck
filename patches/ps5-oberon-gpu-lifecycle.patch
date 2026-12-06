@@ -1,0 +1,437 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+index 15df122ceeca..e2244092706d 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -980,6 +980,7 @@
+ #ifdef CONFIG_X86_PS5
+ 	/* PS5 Pro loaded its own GFX/SDMA firmware, amdgpu/viola_*.bin */
+ 	bool                            ps5_viola_fw;
++	bool                            ps5_legacy_busy_registered;
+ 	/* ps5-gpufreq: gfx/compute busy time */
+ 	spinlock_t			ps5_busy_lock;
+ 	unsigned int			ps5_busy_sources;
+@@ -1401,4 +1402,32 @@
+ 			   uint64_t uid);
+ uint64_t amdgpu_device_get_uid(struct amdgpu_uid *uid_info,
+ 			       enum amdgpu_uid_type type, uint8_t inst);
++#ifdef CONFIG_X86_PS5
++static inline bool amdgpu_is_oberon_research_device(struct amdgpu_device *adev)
++{
++	return adev->pdev->vendor == PCI_VENDOR_ID_ATI &&
++	       adev->pdev->device == 0x13fb && !amdgpu_sriov_vf(adev) &&
++	       amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 1, 3);
++}
++
++extern bool ps5_vm_research;
++static inline bool amdgpu_oberon_vm_research_enabled(struct amdgpu_device *adev)
++{
++	return ps5_vm_research && amdgpu_is_oberon_research_device(adev) &&
++	       !adev->no_hw_access;
++}
++
++bool amdgpu_oberon_hwmon_match(struct amdgpu_device *adev);
++bool amdgpu_oberon_busy_match(struct amdgpu_device *adev);
++void amdgpu_oberon_recovery_log(struct amdgpu_ring *ring,
++                               const char *stage, int ret);
++#else
++static inline bool amdgpu_oberon_vm_research_enabled(struct amdgpu_device *adev)
++{
++	return false;
++}
++static inline void amdgpu_oberon_recovery_log(struct amdgpu_ring *ring,
++                                             const char *stage, int ret) { }
++#endif
++
+ #endif
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+index 73e6b3630ded..54b3d18a81f4 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -108,6 +108,19 @@
+ #define AMDGPU_PCIE_INDEX_HI_FALLBACK (0x44 >> 2)
+ #define AMDGPU_PCIE_DATA_FALLBACK (0x3C >> 2)
+ 
++#ifdef CONFIG_X86_PS5
++/* -1: disabled; 0 or 1: one isolated initialisation-time SDMA test. */
++bool ps5_vm_research;
++module_param(ps5_vm_research, bool, 0444);
++MODULE_PARM_DESC(ps5_vm_research, "Oberon: read-only SDMA/VM/KIQ diagnostic logging");
++static int ps5_sdma_boot_test = -1;
++module_param(ps5_sdma_boot_test, int, 0444);
++MODULE_PARM_DESC(ps5_sdma_boot_test, "Oberon pre-scheduler SDMA reset test (-1 off, 0/1 engine)");
++static int ps5_sdma_sched_test = -1;
++module_param(ps5_sdma_sched_test, int, 0444);
++MODULE_PARM_DESC(ps5_sdma_sched_test, "Oberon post-scheduler pre-migration SDMA reset test (-1 off, 0/1 engine, 2 both)");
++#endif
++
+ #define AMDGPU_VBIOS_SKIP (1U << 0)
+ #define AMDGPU_VBIOS_OPTIONAL (1U << 1)
+ 
+@@ -2197,6 +2210,15 @@
+ 	adev->cg_flags &= amdgpu_cg_mask;
+ 	adev->pg_flags &= amdgpu_pg_mask;
+ 
++#ifdef CONFIG_X86_PS5
++	if (adev->asic_type == CHIP_CYAN_SKILLFISH)
++		dev_info(adev->dev,
++			 "ps5-pm: cg_flags=0x%016llx pg_flags=0x%08x smu_block=%u viola_fw=%u\n",
++			 (unsigned long long)adev->cg_flags, adev->pg_flags,
++			 (unsigned int)!!amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_SMC),
++			 (unsigned int)amdgpu_ps5_viola_fw(adev));
++#endif
++
+ 	amdgpu_smu_early_init(adev);
+ 
+ 	return 0;
+@@ -2496,6 +2518,24 @@
+ 	if (r)
+ 		goto init_failed;
+ 
++#ifdef CONFIG_X86_PS5
++	if (amdgpu_is_oberon_research_device(adev) &&
++	    ps5_sdma_boot_test != -1 && ps5_sdma_sched_test != -1) {
++		dev_warn(adev->dev, "ps5-sdma-sched: conflicting boot test options; both tests skipped\n");
++	} else if (ps5_sdma_boot_test != -1 && amdgpu_is_oberon_research_device(adev)) {
++		if (adev->init_lvl->level != AMDGPU_INIT_LEVEL_DEFAULT ||
++		    amdgpu_in_reset(adev) || adev->in_suspend ||
++		    !amdgpu_ip_member_of_hwini(adev, AMD_IP_BLOCK_TYPE_SDMA)) {
++			dev_warn(adev->dev, "ps5-sdma-boot: skipped non-initial or SDMA-disabled init\n");
++		} else {
++			r = amdgpu_oberon_sdma_boot_test(adev, ps5_sdma_boot_test);
++			if (r)
++				goto init_failed;
++		}
++	}
++#endif
++
++
+ 	/*
+ 	 * retired pages will be loaded from eeprom and reserved here,
+ 	 * it should be called after amdgpu_device_ip_hw_init_phase2  since
+@@ -2548,6 +2588,30 @@
+ 	if (r)
+ 		goto init_failed;
+ 
++#ifdef CONFIG_X86_PS5
++	/* No TTM migration, KFD device or registered DRM clients yet. */
++	if (ps5_sdma_sched_test != -1 && ps5_sdma_boot_test == -1 &&
++	    amdgpu_is_oberon_research_device(adev)) {
++		if (adev->init_lvl->level != AMDGPU_INIT_LEVEL_DEFAULT ||
++		    amdgpu_in_reset(adev) || adev->in_suspend ||
++		    !amdgpu_ip_member_of_hwini(adev, AMD_IP_BLOCK_TYPE_SDMA) ||
++		    ps5_sdma_sched_test < 0 || ps5_sdma_sched_test > 2) {
++			dev_warn(adev->dev, "ps5-sdma-sched: skipped unsupported init or selection\n");
++		} else {
++			/* Both: start with the R08-validated SDMA1, then SDMA0. */
++			r = amdgpu_oberon_sdma_sched_test(adev,
++					ps5_sdma_sched_test == 2 ? 1 : ps5_sdma_sched_test);
++			if (r)
++				goto init_failed;
++			if (ps5_sdma_sched_test == 2) {
++				r = amdgpu_oberon_sdma_sched_test(adev, 0);
++				if (r)
++					goto init_failed;
++			}
++		}
++	}
++#endif
++
+ 	/* If SDMA is not brought up during hwini, the ttm buffer funcs enablement
+ 	 * is delayed after reset-on-init completes.
+ 	 */
+@@ -3035,6 +3099,20 @@
+ 	r = amdgpu_ib_ring_tests(adev);
+ 	if (r)
+ 		dev_err(adev->dev, "ib ring test failed (%d).\n", r);
++#ifdef CONFIG_X86_PS5
++	if (((ps5_sdma_boot_test >= 0 && ps5_sdma_boot_test <= 1 &&
++	      ps5_sdma_sched_test == -1) ||
++	     (ps5_sdma_sched_test >= 0 && ps5_sdma_sched_test <= 2 &&
++	      ps5_sdma_boot_test == -1)) &&
++	    amdgpu_is_oberon_research_device(adev) &&
++	    adev->sdma.num_instances == 2) {
++		/* Observe the existing IB suite; do not submit extra live work. */
++		dev_info(adev->dev,
++			 "ps5-sdma-boot: ordinary_ib_suite ret=%d sdma0_ready=%u sdma1_ready=%u\n",
++			 r, (unsigned int)adev->sdma.instance[0].ring.sched.ready,
++			 (unsigned int)adev->sdma.instance[1].ring.sched.ready);
++	}
++#endif
+ }
+ 
+ static void amdgpu_device_delay_enable_gfx_off(struct work_struct *work)
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
+index 725efa344447..e84a948166f5 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_fence.c
+@@ -850,7 +850,7 @@
+  * @guilty_fence: fence of the ring to update
+  *
+  */
+-void amdgpu_ring_set_fence_errors_and_reemit(struct amdgpu_ring *ring,
++int amdgpu_ring_set_fence_errors_and_reemit(struct amdgpu_ring *ring,
+ 					     struct amdgpu_fence *guilty_fence)
+ {
+ 	struct dma_fence *unprocessed;
+@@ -859,6 +859,7 @@
+ 	unsigned long flags;
+ 	u32 seq, last_seq;
+ 	unsigned int i;
++	int r;
+ 	bool is_guilty_fence;
+ 	bool is_guilty_context;
+ 
+@@ -868,7 +869,7 @@
+ 	/* Hardware completion can precede the interrupt which signals fences. */
+ 	if (last_seq == seq) {
+ 		amdgpu_fence_process(ring);
+-		return;
++		return 0;
+ 	}
+ 
+ 	/* If there is nothing to reemit, return early and set an error on the fence
+@@ -880,10 +881,14 @@
+ 		if (guilty_fence)
+ 			amdgpu_fence_driver_force_completion(ring,
+ 						     &guilty_fence->base);
+-		return;
++		return 0;
+ 	}
+ 	ring->reemit = true;
+-	amdgpu_ring_alloc(ring, ring->ring_backup_entries_to_copy);
++	r = amdgpu_ring_alloc(ring, ring->ring_backup_entries_to_copy);
++	if (r) {
++		ring->reemit = false;
++		return r;
++	}
+ 	spin_lock_irqsave(&ring->fence_drv.lock, flags);
+ 	do {
+ 		last_seq++;
+@@ -922,6 +927,7 @@
+ 	spin_unlock_irqrestore(&ring->fence_drv.lock, flags);
+ 	amdgpu_ring_commit(ring);
+ 	ring->reemit = false;
++	return 0;
+ }
+ 
+ static void amdgpu_ring_backup_unprocessed_command(struct amdgpu_ring *ring,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
+index 92323d0bdb4a..e3df312e03c7 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
+@@ -22,6 +22,7 @@
+  *
+  */
+ #include <linux/kthread.h>
++#include <linux/moduleparam.h>
+ #include <linux/wait.h>
+ #include <linux/sched.h>
+ 
+@@ -33,6 +34,23 @@
+ #include "amdgpu_dev_coredump.h"
+ #include "amdgpu_xgmi.h"
+ 
++#ifdef CONFIG_X86_PS5
++static bool ps5_recovery_trace;
++module_param(ps5_recovery_trace, bool, 0444);
++MODULE_PARM_DESC(ps5_recovery_trace, "Log Oberon GPU recovery stages without additional hardware access");
++
++void amdgpu_oberon_recovery_log(struct amdgpu_ring *ring,
++                               const char *stage, int ret)
++{
++	struct amdgpu_device *adev = ring->adev;
++
++	if (!ps5_recovery_trace || !amdgpu_is_oberon_research_device(adev))
++		return;
++	dev_info(adev->dev, "ps5-recovery: ring=%s stage=%s ret=%d\n",
++		 ring->name, stage, ret);
++}
++#endif
++
+ static void amdgpu_job_do_core_dump(struct amdgpu_device *adev,
+ 				    struct amdgpu_job *job)
+ {
+@@ -108,15 +126,23 @@
+ 	 * Skip it for SRIOV, since VF FLR will be triggered by host driver
+ 	 * before job timeout
+ 	 */
+-	if (!amdgpu_sriov_vf(adev))
++	amdgpu_oberon_recovery_log(ring, "timeout", 0);
++	if (!amdgpu_sriov_vf(adev)) {
++		amdgpu_oberon_recovery_log(ring, "coredump_begin", 0);
+ 		amdgpu_job_core_dump(adev, job);
++		amdgpu_oberon_recovery_log(ring, "coredump_end", 0);
++	}
+ 
+ 	if (amdgpu_gpu_recovery &&
+-	    amdgpu_ring_is_reset_type_supported(ring, AMDGPU_RESET_TYPE_SOFT_RECOVERY) &&
+-	    amdgpu_ring_soft_recovery(ring, job->vmid, s_job->s_fence->parent)) {
+-		dev_err(adev->dev, "ring %s timeout, but soft recovered\n",
+-			s_job->sched->name);
+-		goto exit;
++	    amdgpu_ring_is_reset_type_supported(ring, AMDGPU_RESET_TYPE_SOFT_RECOVERY)) {
++		amdgpu_oberon_recovery_log(ring, "soft_begin", 0);
++		if (amdgpu_ring_soft_recovery(ring, job->vmid, s_job->s_fence->parent)) {
++			amdgpu_oberon_recovery_log(ring, "soft_end", 0);
++			dev_err(adev->dev, "ring %s timeout, but soft recovered\n",
++				s_job->sched->name);
++			goto exit;
++		}
++		amdgpu_oberon_recovery_log(ring, "soft_unsuccessful", 0);
+ 	}
+ 
+ 	dev_err(adev->dev, "ring %s timeout, signaled seq=%u, emitted seq=%u\n",
+@@ -137,7 +163,9 @@
+ 			s_job->sched->name);
+ 		/* Stop the scheduler to prevent anybody else from touching the ring buffer. */
+ 		drm_sched_wqueue_stop(&ring->sched);
++		amdgpu_oberon_recovery_log(ring, "queue_begin", 0);
+ 		r = amdgpu_ring_reset(ring, job->vmid, job->hw_fence);
++		amdgpu_oberon_recovery_log(ring, "queue_end", r);
+ 		if (!r) {
+ 			/* Start the scheduler again */
+ 			drm_sched_wqueue_start(&ring->sched);
+@@ -154,7 +182,9 @@
+ 	/* Attempt an IP block soft reset, if supported. */
+ 	if (amdgpu_gpu_recovery &&
+ 	    amdgpu_ring_is_reset_type_supported(ring, AMDGPU_RESET_TYPE_IP_BLOCK_SOFT_RESET)) {
++		amdgpu_oberon_recovery_log(ring, "ip_begin", 0);
+ 		r = amdgpu_device_ip_soft_reset(ring, job->hw_fence);
++		amdgpu_oberon_recovery_log(ring, "ip_end", r);
+ 		if (!r) {
+ 			atomic_inc(&ring->adev->gpu_reset_counter);
+ 			drm_dev_wedged_event(adev_to_drm(adev), DRM_WEDGE_RECOVERY_NONE, info);
+@@ -180,10 +210,13 @@
+ 		 */
+ 		set_bit(AMDGPU_SKIP_COREDUMP, &reset_context.flags);
+ 
++		amdgpu_oberon_recovery_log(ring, "full_begin", 0);
+ 		r = amdgpu_device_gpu_recover(ring->adev, job, &reset_context);
++		amdgpu_oberon_recovery_log(ring, "full_end", r);
+ 		if (r)
+ 			dev_err(adev->dev, "GPU Recovery Failed: %d\n", r);
+ 	} else {
++		amdgpu_oberon_recovery_log(ring, "full_disabled_suspend_timeout", 0);
+ 		drm_sched_suspend_timeout(&ring->sched);
+ 		if (amdgpu_sriov_vf(adev))
+ 			adev->virt.tdr_debug = true;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.c
+index 5922406d0a03..e9f136778c83 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.c
+@@ -80,11 +80,13 @@
+  * sum of all commands written to the ring.
+  *
+  * Returns:
+- * 0 on success, otherwise -ENOMEM if it tries to allocate more than the
+- * maximum dword allowed for one submission.
++ * 0 on success, -ENOMEM for an oversized submission, or a checked
++ * begin-use error before any ring bookkeeping or commands are emitted.
+  */
+ int amdgpu_ring_alloc(struct amdgpu_ring *ring, unsigned int ndw)
+ {
++	int r = 1;
++
+ 	/* Align requested size with padding so unlock_commit can
+ 	 * pad safely */
+ 	ndw = (ndw + ring->funcs->align_mask) & ~ring->funcs->align_mask;
+@@ -98,10 +100,18 @@
+ 			return -ENOMEM;
+ 	}
+ 
++	if (ring->funcs->begin_use_checked) {
++		r = ring->funcs->begin_use_checked(ring);
++		if (r < 0)
++			return r;
++		if (WARN_ON_ONCE(r > 1))
++			return -EIO;
++	}
++
+ 	ring->count_dw = ndw;
+ 	ring->wptr_old = ring->wptr;
+ 
+-	if (ring->funcs->begin_use)
++	if (r == 1 && ring->funcs->begin_use)
+ 		ring->funcs->begin_use(ring);
+ 
+ 	return 0;
+@@ -916,7 +926,9 @@
+ 				    struct amdgpu_fence *guilty_fence)
+ {
+ 	/* back up the non-guilty commands */
++	amdgpu_oberon_recovery_log(ring, "backup_begin", 0);
+ 	amdgpu_ring_backup_unprocessed_commands(ring, guilty_fence);
++	amdgpu_oberon_recovery_log(ring, "backup_end", 0);
+ }
+ 
+ int amdgpu_ring_reset_helper_end(struct amdgpu_ring *ring,
+@@ -925,14 +937,18 @@
+ 	int r;
+ 
+ 	/* verify that the ring is functional */
++	amdgpu_oberon_recovery_log(ring, "ring_test_begin", 0);
+ 	r = amdgpu_ring_test_ring(ring);
++	amdgpu_oberon_recovery_log(ring, "ring_test_end", r);
+ 	if (r)
+ 		return r;
+ 
+ 	/* set an error on all fences from the context and reemit */
+-	amdgpu_ring_set_fence_errors_and_reemit(ring, guilty_fence);
++	amdgpu_oberon_recovery_log(ring, "reemit_begin", 0);
++	r = amdgpu_ring_set_fence_errors_and_reemit(ring, guilty_fence);
++	amdgpu_oberon_recovery_log(ring, "reemit_end", r);
+ 
+-	return 0;
++	return r;
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
+index 1f8cb0e21f8f..66722f61899e 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ring.h
+@@ -31,6 +31,8 @@
+ 
+ struct amdgpu_device;
+ struct amdgpu_ring;
++/* Checked VCN2 begin-use callback; legacy VCN callbacks are unchanged. */
++int amdgpu_vcn_ring_begin_use_checked(struct amdgpu_ring *ring);
+ struct amdgpu_ib;
+ struct amdgpu_cs_parser;
+ struct amdgpu_job;
+@@ -159,7 +161,7 @@
+ void amdgpu_fence_driver_set_error(struct amdgpu_ring *ring, int error);
+ void amdgpu_fence_driver_force_completion(struct amdgpu_ring *ring,
+ 					  struct dma_fence *timedout_fence);
+-void amdgpu_ring_set_fence_errors_and_reemit(struct amdgpu_ring *ring,
++int amdgpu_ring_set_fence_errors_and_reemit(struct amdgpu_ring *ring,
+ 					     struct amdgpu_fence *guilty_fence);
+ 
+ int amdgpu_fence_driver_init_ring(struct amdgpu_ring *ring);
+@@ -275,6 +277,8 @@
+ 	unsigned (*init_cond_exec)(struct amdgpu_ring *ring, uint64_t addr);
+ 	/* note usage for clock and power gating */
+ 	void (*begin_use)(struct amdgpu_ring *ring);
++	/* 0: acquired, 1: use legacy callback, negative: failed. */
++	int (*begin_use_checked)(struct amdgpu_ring *ring);
+ 	void (*end_use)(struct amdgpu_ring *ring);
+ 	void (*emit_switch_buffer) (struct amdgpu_ring *ring);
+ 	void (*emit_cntxcntl) (struct amdgpu_ring *ring, uint32_t flags);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index e9170cd475f0..e6cf6e64ada0 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -2884,6 +2884,13 @@
+ #else
+ 	adev->vm_manager.vm_update_mode = 0;
+ #endif
++	if (amdgpu_oberon_vm_research_enabled(adev))
++		dev_info(adev->dev,
++			 "ps5-vm-research: requested=%d effective=%d gfx_cpu=%u compute_cpu=%u full_visible=%u\n",
++			 amdgpu_vm_update_mode, adev->vm_manager.vm_update_mode,
++			 (unsigned int)!!(adev->vm_manager.vm_update_mode & AMDGPU_VM_USE_CPU_FOR_GFX),
++			 (unsigned int)!!(adev->vm_manager.vm_update_mode & AMDGPU_VM_USE_CPU_FOR_COMPUTE),
++			 (unsigned int)amdgpu_gmc_vram_full_visible(&adev->gmc));
+ }
+ 
+ /**

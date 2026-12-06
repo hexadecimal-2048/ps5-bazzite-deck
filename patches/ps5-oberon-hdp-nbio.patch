@@ -1,0 +1,256 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+index 8bc001dc9f63..e16a5cb6181a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c
+@@ -133,6 +133,65 @@
+ 	WREG32_SOC15(HDP, 0, mmHDP_CLK_CNTL, hdp_clk_cntl);
+ }
+ 
++#ifdef CONFIG_X86_PS5
++/* Called only from the original-Oberon common clock gating lifecycle.
++ * These are control bits, not physical SRAM residency measurements.
++ */
++void hdp_v5_0_oberon_ls_snapshot(struct amdgpu_device *adev, bool gate, bool after)
++{
++	u32 clk, mem;
++
++	if (adev->no_hw_access)
++		return;
++
++	clk = RREG32_SOC15(HDP, 0, mmHDP_CLK_CNTL);
++	mem = RREG32_SOC15(HDP, 0, mmHDP_MEM_POWER_CTRL);
++	if (clk == U32_MAX || mem == U32_MAX) {
++		dev_warn(adev->dev, "ps5-hdp-ls-audit: gate=%u after=%u inaccessible clk=%08x mem=%08x\n",
++			 (unsigned int)gate, (unsigned int)after, clk, mem);
++		return;
++	}
++
++	dev_info(adev->dev,
++		 "ps5-hdp-ls-audit: gate=%u after=%u clk=%08x mem=%08x iph_override=%u rc_override=%u iph_ctrl=%u iph_ls=%u iph_ds=%u iph_sd=%u rc_ctrl=%u rc_ls=%u rc_ds=%u rc_sd=%u\n",
++		 (unsigned int)gate, (unsigned int)after, clk, mem,
++		 (unsigned int)!!(clk & HDP_CLK_CNTL__IPH_MEM_CLK_SOFT_OVERRIDE_MASK),
++		 (unsigned int)!!(clk & HDP_CLK_CNTL__RC_MEM_CLK_SOFT_OVERRIDE_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__IPH_MEM_POWER_CTRL_EN_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__IPH_MEM_POWER_LS_EN_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__IPH_MEM_POWER_DS_EN_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__IPH_MEM_POWER_SD_EN_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__RC_MEM_POWER_CTRL_EN_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__RC_MEM_POWER_LS_EN_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__RC_MEM_POWER_DS_EN_MASK),
++		 (unsigned int)!!(mem & HDP_MEM_POWER_CTRL__RC_MEM_POWER_SD_EN_MASK));
++}
++
++static void hdp_v5_0_oberon_mgcg(struct amdgpu_device *adev, bool enable)
++{
++	const u32 mask = HDP_CLK_CNTL__IPH_MEM_CLK_SOFT_OVERRIDE_MASK |
++		HDP_CLK_CNTL__RC_MEM_CLK_SOFT_OVERRIDE_MASK |
++		HDP_CLK_CNTL__DBUS_CLK_SOFT_OVERRIDE_MASK |
++		HDP_CLK_CNTL__DYN_CLK_SOFT_OVERRIDE_MASK |
++		HDP_CLK_CNTL__XDP_REG_CLK_SOFT_OVERRIDE_MASK |
++		HDP_CLK_CNTL__HDP_REG_CLK_SOFT_OVERRIDE_MASK;
++	u32 before, target, after;
++
++	before = RREG32_SOC15(HDP, 0, mmHDP_CLK_CNTL);
++	if (before == U32_MAX) {
++		dev_warn(adev->dev, "ps5-hdp-cg: inaccessible before register, no write\n");
++		return;
++	}
++	target = enable ? before & ~mask : before | mask;
++	if (target != before)
++		WREG32_SOC15(HDP, 0, mmHDP_CLK_CNTL, target);
++	after = RREG32_SOC15(HDP, 0, mmHDP_CLK_CNTL);
++	dev_info(adev->dev, "ps5-hdp-cg: gate=%u before=%08x target=%08x after=%08x mask=%08x ok=%u\n",
++		 (unsigned int)enable, before, target, after, mask,
++		 (unsigned int)(after != U32_MAX && (after & mask) == (target & mask)));
++}
++#endif
++
+ static void hdp_v5_0_update_medium_grain_clock_gating(struct amdgpu_device *adev,
+ 						      bool enable)
+ {
+@@ -141,6 +200,15 @@
+ 	if (!(adev->cg_flags & AMD_CG_SUPPORT_HDP_MGCG))
+ 		return;
+ 
++#ifdef CONFIG_X86_PS5
++	if (amdgpu_is_oberon_research_device(adev) &&
++	    adev->pdev->revision == 0 && !ps5_mp1_uses_viola_fw() &&
++	    amdgpu_ip_version(adev, HDP_HWIP, 0) == IP_VERSION(5, 0, 1)) {
++		if (!adev->no_hw_access)
++			hdp_v5_0_oberon_mgcg(adev, enable);
++		return;
++	}
++#endif
+ 	hdp_clk_cntl = RREG32_SOC15(HDP, 0, mmHDP_CLK_CNTL);
+ 
+ 	if (enable) {
+@@ -175,9 +243,21 @@
+ 					    u64 *flags)
+ {
+ 	uint32_t tmp;
++#ifdef CONFIG_X86_PS5
++	bool oberon = amdgpu_is_oberon_research_device(adev) &&
++		adev->pdev->revision == 0 && !ps5_mp1_uses_viola_fw() &&
++		amdgpu_ip_version(adev, HDP_HWIP, 0) == IP_VERSION(5, 0, 1);
++
++	if (oberon && adev->no_hw_access)
++		return;
++#endif
+ 
+ 	/* AMD_CG_SUPPORT_HDP_MGCG */
+ 	tmp = RREG32_SOC15(HDP, 0, mmHDP_CLK_CNTL);
++#ifdef CONFIG_X86_PS5
++	if (oberon && tmp == U32_MAX)
++		return;
++#endif
+ 	if (!(tmp & (HDP_CLK_CNTL__IPH_MEM_CLK_SOFT_OVERRIDE_MASK |
+ 		     HDP_CLK_CNTL__RC_MEM_CLK_SOFT_OVERRIDE_MASK |
+ 		     HDP_CLK_CNTL__DBUS_CLK_SOFT_OVERRIDE_MASK |
+@@ -186,6 +266,13 @@
+ 		     HDP_CLK_CNTL__HDP_REG_CLK_SOFT_OVERRIDE_MASK)))
+ 		*flags |= AMD_CG_SUPPORT_HDP_MGCG;
+ 
++#ifdef CONFIG_X86_PS5
++	/* SRAM control fields are not qualified as state telemetry.
++	 * Keep the separate, default-off R60 snapshot for raw readback.
++	 */
++	if (oberon)
++		return;
++#endif
+ 	/* AMD_CG_SUPPORT_HDP_LS/DS/SD */
+ 	tmp = RREG32_SOC15(HDP, 0, mmHDP_MEM_POWER_CTRL);
+ 	if (tmp & HDP_MEM_POWER_CTRL__IPH_MEM_POWER_LS_EN_MASK)
+diff --git a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.h b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.h
+index 2d5ec2b419f3..441ed0d2661d 100644
+--- a/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.h
++++ b/drivers/gpu/drm/amd/amdgpu/hdp_v5_0.h
+@@ -28,4 +28,8 @@
+ 
+ extern const struct amdgpu_hdp_funcs hdp_v5_0_funcs;
+ 
++#ifdef CONFIG_X86_PS5
++void hdp_v5_0_oberon_ls_snapshot(struct amdgpu_device *adev, bool gate, bool after);
++#endif
++
+ #endif
+diff --git a/drivers/gpu/drm/amd/amdgpu/nv.c b/drivers/gpu/drm/amd/amdgpu/nv.c
+index 4dd74a34cc61..458ca0af751e 100644
+--- a/drivers/gpu/drm/amd/amdgpu/nv.c
++++ b/drivers/gpu/drm/amd/amdgpu/nv.c
+@@ -64,6 +64,47 @@
+ #include "smuio_v11_0.h"
+ #include "smuio_v11_0_6.h"
+ 
++#ifdef CONFIG_X86_PS5
++/* Experimental capability: only the original Oberon VCN 2.0.3 block. */
++static bool ps5_vcn_mgcg;
++module_param_named(ps5_vcn_mgcg, ps5_vcn_mgcg, bool, 0444);
++MODULE_PARM_DESC(ps5_vcn_mgcg, "Oberon: opt in to VCN medium grain clock gating (experimental)");
++/* HDP only: NBIO 2.1.1 is not in the generic CG switch. */
++static bool ps5_hdp_mgcg;
++module_param_named(ps5_hdp_mgcg, ps5_hdp_mgcg, bool, 0444);
++MODULE_PARM_DESC(ps5_hdp_mgcg, "Oberon: experimental HDP medium grain clock gating");
++/* Readback only: does not admit any HDP memory sleep capability. */
++static bool ps5_hdp_ls_audit;
++module_param_named(ps5_hdp_ls_audit, ps5_hdp_ls_audit, bool, 0444);
++MODULE_PARM_DESC(ps5_hdp_ls_audit, "Oberon: audit HDP SRAM controls at common clock gating callbacks (read-only)");
++
++/* Separate opt-ins: do not couple clock gating to SRAM light sleep. */
++static bool ps5_sdma_mgcg;
++module_param_named(ps5_sdma_mgcg, ps5_sdma_mgcg, bool, 0444);
++MODULE_PARM_DESC(ps5_sdma_mgcg, "Oberon: experimental SDMA medium grain clock gating");
++static bool ps5_sdma_ls;
++module_param_named(ps5_sdma_ls, ps5_sdma_ls, bool, 0444);
++MODULE_PARM_DESC(ps5_sdma_ls, "Oberon: experimental SDMA memory light sleep");
++
++static bool nv_oberon_hdp_ls_audit(struct amdgpu_device *adev)
++{
++	return ps5_hdp_ls_audit && amdgpu_is_oberon_research_device(adev) &&
++	       adev->pdev->revision == 0 && !ps5_mp1_uses_viola_fw() &&
++	       amdgpu_ip_version(adev, NBIO_HWIP, 0) == IP_VERSION(2, 1, 1) &&
++	       amdgpu_ip_version(adev, HDP_HWIP, 0) == IP_VERSION(5, 0, 1) &&
++	       !adev->no_hw_access;
++}
++
++static bool nv_oberon_hdp_mgcg(struct amdgpu_device *adev)
++{
++	return ps5_hdp_mgcg && amdgpu_is_oberon_research_device(adev) &&
++	       adev->pdev->revision == 0 && !ps5_mp1_uses_viola_fw() &&
++	       amdgpu_ip_version(adev, NBIO_HWIP, 0) == IP_VERSION(2, 1, 1) &&
++	       amdgpu_ip_version(adev, HDP_HWIP, 0) == IP_VERSION(5, 0, 1) &&
++	       !adev->no_hw_access;
++}
++#endif
++
+ static const struct amd_ip_funcs nv_common_ip_funcs;
+ 
+ /* Navi */
+@@ -833,6 +874,28 @@
+ #ifdef CONFIG_X86_PS5
+ 		/* Hardcode bc250's id. Remove when mesa's patch is widely available. */
+ 		adev->external_rev_id = 0x84;
++		if (ps5_vcn_mgcg && amdgpu_is_oberon_research_device(adev) &&
++		    amdgpu_ip_version(adev, UVD_HWIP, 0) == IP_VERSION(2, 0, 3) &&
++		    !adev->no_hw_access) {
++			adev->cg_flags |= AMD_CG_SUPPORT_VCN_MGCG;
++			dev_info(adev->dev, "ps5-vcn-cg: capability requested (subject to cg_mask)\n");
++		}
++		if (amdgpu_is_oberon_research_device(adev) &&
++		    adev->pdev->revision == 0 && !ps5_mp1_uses_viola_fw() &&
++		    !adev->no_hw_access &&
++		    amdgpu_ip_version(adev, SDMA0_HWIP, 0) == IP_VERSION(5, 0, 1)) {
++			if (ps5_sdma_mgcg)
++				adev->cg_flags |= AMD_CG_SUPPORT_SDMA_MGCG;
++			if (ps5_sdma_ls)
++				adev->cg_flags |= AMD_CG_SUPPORT_SDMA_LS;
++			if (ps5_sdma_mgcg || ps5_sdma_ls)
++				dev_info(adev->dev, "ps5-sdma-cg: requested mgcg=%u ls=%u (subject to cg_mask)\n",
++					 (unsigned int)ps5_sdma_mgcg, (unsigned int)ps5_sdma_ls);
++		}
++		if (nv_oberon_hdp_mgcg(adev)) {
++			adev->cg_flags |= AMD_CG_SUPPORT_HDP_MGCG;
++			dev_info(adev->dev, "ps5-hdp-cg: capability requested (subject to cg_mask)\n");
++		}
+ #endif
+ 		break;
+ 	case IP_VERSION(10, 3, 6):
+@@ -1010,6 +1073,21 @@
+ 		return 0;
+ 
+ 	switch (amdgpu_ip_version(adev, NBIO_HWIP, 0)) {
++#ifdef CONFIG_X86_PS5
++	case IP_VERSION(2, 1, 1):
++		/* Do not activate the NBIO/SMUIO callbacks for this IP. */
++		if (nv_oberon_hdp_ls_audit(adev))
++			hdp_v5_0_oberon_ls_snapshot(adev,
++					state == AMD_CG_STATE_GATE, false);
++		if (nv_oberon_hdp_mgcg(adev) &&
++		    (adev->cg_flags & AMD_CG_SUPPORT_HDP_MGCG))
++			adev->hdp.funcs->update_clock_gating(adev,
++					state == AMD_CG_STATE_GATE);
++		if (nv_oberon_hdp_ls_audit(adev))
++			hdp_v5_0_oberon_ls_snapshot(adev,
++					state == AMD_CG_STATE_GATE, true);
++		break;
++#endif
+ 	case IP_VERSION(2, 3, 0):
+ 	case IP_VERSION(2, 3, 1):
+ 	case IP_VERSION(2, 3, 2):
+@@ -1046,7 +1124,16 @@
+ 	if (amdgpu_sriov_vf(adev))
+ 		*flags = 0;
+ 
+-	adev->nbio.funcs->get_clockgating_state(adev, flags);
++#ifdef CONFIG_X86_PS5
++	/* NBIO 2.1.1 reuses the 2.3 table, but its gating register
++	 * layout is not qualified on original Oberon. Match the setter
++	 * exclusion: do not infer active gating from this getter.
++	 */
++	if (!(amdgpu_is_oberon_research_device(adev) &&
++	      adev->pdev->revision == 0 && !ps5_mp1_uses_viola_fw() &&
++	      amdgpu_ip_version(adev, NBIO_HWIP, 0) == IP_VERSION(2, 1, 1)))
++#endif
++		adev->nbio.funcs->get_clockgating_state(adev, flags);
+ 
+ 	adev->hdp.funcs->get_clock_gating_state(adev, flags);
+ 

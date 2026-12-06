@@ -1,0 +1,217 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c
+index f280a5c213fd..0b1fa860249b 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c
+@@ -1221,7 +1221,8 @@
+ 		func(adev, ras_error_status, i);
+ }
+ 
+-uint32_t amdgpu_kiq_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t xcc_id)
++static uint32_t amdgpu_kiq_rreg_internal(struct amdgpu_device *adev,
++					 uint32_t reg, uint32_t xcc_id, int *status)
+ {
+ 	signed long r, cnt = 0;
+ 	unsigned long flags;
+@@ -1229,11 +1230,19 @@
+ 	struct amdgpu_kiq *kiq = &adev->gfx.kiq[xcc_id];
+ 	struct amdgpu_ring *ring = &kiq->ring;
+ 
++	if (status)
++		*status = -EIO;
++
+ 	if (amdgpu_device_skip_hw_access(adev))
+ 		return 0;
+ 
+-	if (adev->mes.ring[0].sched.ready)
++	if (adev->mes.ring[0].sched.ready) {
++		if (status) {
++			*status = -EOPNOTSUPP;
++			return ~0U;
++		}
+ 		return amdgpu_mes_rreg(adev, reg, xcc_id);
++	}
+ 
+ 	BUG_ON(!ring->funcs->emit_rreg);
+ 
+@@ -1282,6 +1291,8 @@
+ 	mb();
+ 	value = adev->wb.wb[reg_val_offs];
+ 	amdgpu_wb_free(adev, reg_val_offs);
++	if (status && r >= 1)
++		*status = 0;
+ 	return value;
+ 
+ failed_undo:
+@@ -1293,6 +1304,28 @@
+ 		amdgpu_wb_free(adev, reg_val_offs);
+ 	dev_err(adev->dev, "failed to read reg:%x\n", reg);
+ 	return ~0;
++}
++
++/* Preserve the legacy accessor semantics for all existing users. */
++uint32_t amdgpu_kiq_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t xcc_id)
++{
++	return amdgpu_kiq_rreg_internal(adev, reg, xcc_id, NULL);
++}
++
++/* Fixed diagnostic callers hold the reset read lock and a live device ref.
++ * A completed fence distinguishes a returned all-ones value from failure.
++ * The legacy KIQ helper's bounded retry and cleanup policy is unchanged.
++ */
++int amdgpu_kiq_rreg_checked(struct amdgpu_device *adev, uint32_t reg, uint32_t *value)
++{
++	struct amdgpu_ring *ring = &adev->gfx.kiq[0].ring;
++	int status;
++
++	if (amdgpu_device_skip_hw_access(adev) || !ring->sched.ready ||
++	    !ring->funcs || !ring->funcs->emit_rreg)
++		return -EAGAIN;
++	*value = amdgpu_kiq_rreg_internal(adev, reg, 0, &status);
++	return status;
+ }
+ 
+ void amdgpu_kiq_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_t xcc_id)
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
+index 1023719c18bb..615031f427ad 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
+@@ -642,6 +642,7 @@
+ 				  struct amdgpu_irq_src *source,
+ 				  struct amdgpu_iv_entry *entry);
+ uint32_t amdgpu_kiq_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t xcc_id);
++int amdgpu_kiq_rreg_checked(struct amdgpu_device *adev, uint32_t reg, uint32_t *value);
+ void amdgpu_kiq_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_t xcc_id);
+ void amdgpu_gfx_get_hdp_flush_mask(struct amdgpu_ring *ring,
+ 		uint32_t *ref_and_mask, uint32_t *reg_mem_engine);
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 621df344abca..02d7531c10f3 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -8604,6 +8604,16 @@
+ 	struct amdgpu_device *adev = ip_block->adev;
+ 	int data;
+ 
++#ifdef CONFIG_X86_PS5
++	/* R04 returned all ones via both access paths on this hardware.
++	 * No GFX gating controls are enabled here; do not advertise inaccessible
++	 * enable bits as active or repeat the unqualified KIQ reads.
++	 */
++	if (amdgpu_is_oberon_research_device(adev) &&
++	    adev->pdev->revision == 0 && !amdgpu_ps5_viola_fw(adev))
++		return;
++#endif
++
+ 	/* AMD_CG_SUPPORT_GFX_FGCG */
+ 	data = RREG32_KIQ(SOC15_REG_OFFSET(GC, 0, mmRLC_CGTT_MGCG_OVERRIDE));
+ 	if (!(data & RLC_CGTT_MGCG_OVERRIDE__GFXIP_FGCG_OVERRIDE_MASK))
+@@ -9601,6 +9611,36 @@
+ 	amdgpu_ring_insert_nop(ring, num_nop - 1);
+ }
+ 
++/* CPU-side evidence only. The MQD value may itself be stale. */
++static void oberon_kiq_failure_snapshot(struct amdgpu_ring *ring,
++					struct amdgpu_ring *kiq_ring,
++					const char *stage, unsigned int vmid,
++					u64 wait_addr, u32 request, bool gfx_mqd)
++{
++	struct amdgpu_device *adev = ring->adev;
++	u32 active = 0, rp = 0;
++	u64 wp = 0;
++	bool mqd_valid = false;
++
++	if (!amdgpu_oberon_vm_research_enabled(adev))
++		return;
++	if (gfx_mqd && ring->mqd_ptr) {
++		struct v10_gfx_mqd *mqd = ring->mqd_ptr;
++
++		memcpy_fromio(&active, &mqd->cp_gfx_hqd_active, sizeof(active));
++		mqd_valid = true;
++	}
++	if (kiq_ring->rptr_cpu_addr)
++		rp = READ_ONCE(*kiq_ring->rptr_cpu_addr);
++	if (kiq_ring->wptr_cpu_addr)
++		wp = atomic64_read((atomic64_t *)kiq_ring->wptr_cpu_addr);
++	dev_info_ratelimited(adev->dev,
++		"ps5-kiq-research: ring=%s stage=%s vmid=%u wait_addr=%016llx request=%08x mqd_valid=%u mqd_active=%08x kiq_shadow_rp=%08x kiq_shadow_wp=%016llx kiq_sw_wp=%016llx\n",
++		ring->name, stage, vmid, (unsigned long long)wait_addr, request,
++		(unsigned int)mqd_valid, active, rp, (unsigned long long)wp,
++		(unsigned long long)READ_ONCE(kiq_ring->wptr));
++}
++
+ static int gfx_v10_0_reset_kgq(struct amdgpu_ring *ring,
+ 			       unsigned int vmid,
+ 			       struct amdgpu_fence *timedout_fence)
+@@ -9643,10 +9683,15 @@
+ 	amdgpu_ring_commit(kiq_ring);
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-	if (r)
++	amdgpu_oberon_recovery_log(ring, "kgq_kiq_vmid_reset", r);
++	if (r) {
++		oberon_kiq_failure_snapshot(ring, kiq_ring, "kgq_kiq_vmid_reset",
++					    vmid, addr, tmp, true);
+ 		return r;
++	}
+ 
+ 	r = gfx_v10_0_kgq_init_queue(ring, true);
++	amdgpu_oberon_recovery_log(ring, "kgq_init", r);
+ 	if (r) {
+ 		DRM_ERROR("fail to init kgq\n");
+ 		return r;
+@@ -9662,8 +9707,12 @@
+ 	amdgpu_ring_commit(kiq_ring);
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-	if (r)
++	amdgpu_oberon_recovery_log(ring, "kgq_kiq_remap", r);
++	if (r) {
++		oberon_kiq_failure_snapshot(ring, kiq_ring, "kgq_kiq_remap",
++					    vmid, 0, 0, true);
+ 		return r;
++	}
+ 
+ 	return amdgpu_ring_reset_helper_end(ring, timedout_fence);
+ }
+@@ -9695,8 +9744,12 @@
+ 	amdgpu_ring_commit(kiq_ring);
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-	if (r)
++	amdgpu_oberon_recovery_log(ring, "kcq_kiq_unmap", r);
++	if (r) {
++		oberon_kiq_failure_snapshot(ring, kiq_ring, "kcq_kiq_unmap",
++					    vmid, 0, 0, false);
+ 		return r;
++	}
+ 
+ 	/* make sure dequeue is complete*/
+ 	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
+@@ -9712,12 +9765,14 @@
+ 	nv_grbm_select(adev, 0, 0, 0, 0);
+ 	mutex_unlock(&adev->srbm_mutex);
+ 	amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	amdgpu_oberon_recovery_log(ring, "kcq_hqd_deactivate", r);
+ 	if (r) {
+ 		dev_err(adev->dev, "fail to wait on hqd deactivate\n");
+ 		return r;
+ 	}
+ 
+ 	r = gfx_v10_0_kcq_init_queue(ring, true);
++	amdgpu_oberon_recovery_log(ring, "kcq_init", r);
+ 	if (r) {
+ 		dev_err(adev->dev, "fail to init kcq\n");
+ 		return r;
+@@ -9732,8 +9787,12 @@
+ 	amdgpu_ring_commit(kiq_ring);
+ 	r = amdgpu_ring_test_ring(kiq_ring);
+ 	spin_unlock_irqrestore(&kiq->ring_lock, flags);
+-	if (r)
++	amdgpu_oberon_recovery_log(ring, "kcq_kiq_remap", r);
++	if (r) {
++		oberon_kiq_failure_snapshot(ring, kiq_ring, "kcq_kiq_remap",
++					    vmid, 0, 0, false);
+ 		return r;
++	}
+ 
+ 	return amdgpu_ring_reset_helper_end(ring, timedout_fence);
+ }

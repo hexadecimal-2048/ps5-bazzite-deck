@@ -1,0 +1,636 @@
+diff --git a/arch/x86/platform/ps5/ps5.c b/arch/x86/platform/ps5/ps5.c
+index acfbaf873315..6cab724f5195 100644
+--- a/arch/x86/platform/ps5/ps5.c
++++ b/arch/x86/platform/ps5/ps5.c
+@@ -2,6 +2,11 @@
+ 
+ #include <linux/module.h>
+ #include <linux/ps5.h>
++#include <linux/suspend.h>
++#include <linux/init.h>
++#include <linux/irqflags.h>
++#include <linux/cpumask.h>
++#include <asm/realmode.h>
+ 
+ #include <asm/apic.h>
+ #include <asm/i8259.h>
+@@ -37,8 +42,100 @@
+ 	return -ENODEV;
+ }
+ 
++/* Experimental PM-core exercise only. Never issue an S3 firmware command. */
++#if defined(CONFIG_SUSPEND) && defined(CONFIG_ACPI_SLEEP)
++static bool ps5_platform_detected __initdata;
++static bool ps5_s3_dryrun_enabled __initdata;
++static bool ps5_s3_dryrun_active;
++
++static int __init ps5_s3_dryrun_setup(char *str)
++{
++	if (kstrtobool(str, &ps5_s3_dryrun_enabled))
++		ps5_s3_dryrun_enabled = false;
++	return 1;
++}
++__setup("ps5_s3_dryrun=", ps5_s3_dryrun_setup);
++
++static int ps5_s3_dryrun_begin(suspend_state_t state)
++{
++	if (state != PM_SUSPEND_MEM)
++		return 0;
++	if (!real_mode_header || !real_mode_header->wakeup_start ||
++	    !real_mode_header->wakeup_header) {
++		pr_err("PS5 S3 dryrun: wake structures unavailable\n");
++		return -ENODEV;
++	}
++	ps5_s3_dryrun_active = true;
++	pr_info("PS5 S3 dryrun: begin, wake entry=%#x header=%#x\n",
++		real_mode_header->wakeup_start, real_mode_header->wakeup_header);
++	return 0;
++}
++
++static int ps5_s3_dryrun_prepare(void)
++{
++	pr_info("PS5 S3 dryrun: prepare\n");
++	return 0;
++}
++
++static int ps5_s3_dryrun_prepare_late(void)
++{
++	pr_info("PS5 S3 dryrun: device noirq phase reached\n");
++	return 0;
++}
++
++static int ps5_s3_dryrun_enter(suspend_state_t state)
++{
++	pr_info("PS5 S3 dryrun: entry blocked, state=%d irqs_disabled=%d online_cpus=%u\n",
++		state, irqs_disabled(), num_online_cpus());
++	/* Intentionally report failure so no caller mistakes this for S3. */
++	return -EOPNOTSUPP;
++}
++
++static void ps5_s3_dryrun_wake(void)
++{
++	pr_info("PS5 S3 dryrun: wake/unwind\n");
++}
++
++static void ps5_s3_dryrun_finish(void)
++{
++	pr_info("PS5 S3 dryrun: finish\n");
++}
++
++static void ps5_s3_dryrun_end(void)
++{
++	if (ps5_s3_dryrun_active) {
++		ps5_s3_dryrun_active = false;
++		pr_info("PS5 S3 dryrun: end\n");
++	}
++}
++
++static const struct platform_suspend_ops ps5_s3_dryrun_ops = {
++	.valid = suspend_valid_only_mem,
++	.begin = ps5_s3_dryrun_begin,
++	.prepare = ps5_s3_dryrun_prepare,
++	.prepare_late = ps5_s3_dryrun_prepare_late,
++	.enter = ps5_s3_dryrun_enter,
++	.wake = ps5_s3_dryrun_wake,
++	.finish = ps5_s3_dryrun_finish,
++	.end = ps5_s3_dryrun_end,
++};
++
++static int __init ps5_s3_dryrun_init(void)
++{
++	if (!ps5_platform_detected || !ps5_s3_dryrun_enabled)
++		return 0;
++	suspend_set_ops(&ps5_s3_dryrun_ops);
++	pr_warn("PS5 S3 dryrun: enabled; deep hardware entry always blocked\n");
++	return 0;
++}
++late_initcall(ps5_s3_dryrun_init);
++#endif
++
+ void __init x86_ps5_early_setup(void)
+ {
++#if defined(CONFIG_SUSPEND) && defined(CONFIG_ACPI_SLEEP)
++	ps5_platform_detected = true;
++#endif
+ 	x86_platform.calibrate_tsc = ps5_calibrate_tsc;
+ 	x86_platform.get_wallclock = ps5_get_wallclock;
+ 	x86_platform.set_wallclock = ps5_set_wallclock;
+diff --git a/drivers/cpufreq/ps5-cpufreq.c b/drivers/cpufreq/ps5-cpufreq.c
+index 5da046af7223..7f6f24d8a204 100644
+--- a/drivers/cpufreq/ps5-cpufreq.c
++++ b/drivers/cpufreq/ps5-cpufreq.c
+@@ -1,30 +1,369 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ 
+-#include <linux/bitfield.h>
+ #include <linux/cpufreq.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
+ #include <linux/ps5.h>
++#include <linux/cpu.h>
++#include <linux/delay.h>
++#include <linux/math64.h>
++#include <linux/smp.h>
++#include <linux/topology.h>
++#include <linux/workqueue.h>
++#include <linux/preempt.h>
++#include <linux/ktime.h>
++#include <asm/cpufeature.h>
++#include <asm/msr.h>
++#include <asm/msr-index.h>
+ 
+-#define PS5_SMU_MSG_SET_PSTATE		0x0b
++/* R29: establish the firmware bit-to-Linux SMT pair mapping empirically.
++ * Never infer it from APIC or Linux CPU numbering. Test only P0 and P1.
++ */
++static bool per_core;
++module_param(per_core, bool, 0444);
++MODULE_PARM_DESC(per_core, "Validate Oberon core mapping and enable SMT-paired CPUfreq policies");
++static bool percore_active;
++static u8 percore_mask[NR_CPUS];
+ 
+-#define PS5_PSTATE_MASK			GENMASK(19, 16)
+-#define PS5_CORE_MASK_ALL		0xff
++struct ps5_counter_sample {
++	u32 ratio;
++	u64 da, dm, elapsed_ns;
++	int stage;
++};
+ 
+-#define PS5_CPU_MHZ_FLOOR		3200
+-#define PS5_CPU_MHZ_CEIL		3500
++/* R45: reuse the R30C active ktime loop, shortened to 5ms to limit
++ * preempt-off time. Interrupts remain enabled. No MSR writes.
++ * The count floor rejects the very low activity seen in R43.
++ */
++#define PS5_MAP_SAMPLES 5
++#define PS5_MAP_MAX_SAMPLES 7
++#define PS5_MAP_WINDOW_NS 5000000ULL
++#define PS5_MAP_MAX_NS 10000000ULL
++#define PS5_MAP_MAX_LOOPS 2000000U
++static long ps5_sample_ratio(void *arg)
++{
++	struct ps5_counter_sample *s = arg;
++	u64 a0, a1, m0, m1, start;
++	unsigned int i;
++	long ret = -EIO;
+ 
+-#define PS5_GPU_MHZ_FLOOR		2000
+-#define PS5_GPU_MHZ_CEIL		2230
++	preempt_disable();
++	s->stage = 1;
++	if (rdmsrq_safe(MSR_IA32_MPERF, &m0))
++		goto out;
++	s->stage = 2;
++	if (rdmsrq_safe(MSR_IA32_APERF, &a0))
++		goto out;
++	start = ktime_get_ns();
++	for (i = 0; i < PS5_MAP_MAX_LOOPS; i++) {
++		if (ktime_get_ns() - start >= PS5_MAP_WINDOW_NS)
++			break;
++		barrier();
++	}
++	s->elapsed_ns = ktime_get_ns() - start;
++	s->stage = 3;
++	if (rdmsrq_safe(MSR_IA32_APERF, &a1))
++		goto out;
++	s->stage = 4;
++	if (rdmsrq_safe(MSR_IA32_MPERF, &m1))
++		goto out;
++	s->da = a1 - a0;
++	s->dm = m1 - m0;
++	s->stage = 5;
++	if (s->elapsed_ns < PS5_MAP_WINDOW_NS || s->elapsed_ns > PS5_MAP_MAX_NS ||
++	    s->da < 1000000 || s->dm < 1000000 ||
++	    s->dm < s->elapsed_ns / 2 ||
++	    s->da > 100000000 || s->dm > 100000000) {
++		ret = -ERANGE;
++		goto out;
++	}
++	s->stage = 6;
++	s->ratio = div64_u64(s->da * 1000, s->dm);
++	if (s->ratio < 100 || s->ratio > 4000) {
++		ret = -ERANGE;
++		goto out;
++	}
++	s->stage = 0;
++	ret = 0;
++out:
++	preempt_enable();
++	return ret;
++}
++
++/* Five valid readings, with at least four within 3% of the median.
++ * This rejects dispersed readings rather than treating their mean as evidence.
++ * One isolated outlier does not poison an entire mapping attempt.
++ */
++static int ps5_sample_median(u32 values[PS5_MAP_SAMPLES], u32 *ratio)
++{
++	int i, j, agree = 0;
++	u32 v, median;
++
++	for (i = 1; i < PS5_MAP_SAMPLES; i++) {
++		v = values[i];
++		for (j = i; j > 0 && values[j - 1] > v; j--)
++			values[j] = values[j - 1];
++		values[j] = v;
++	}
++	median = values[PS5_MAP_SAMPLES / 2];
++	for (i = 0; i < PS5_MAP_SAMPLES; i++)
++		if (values[i] * 100 >= median * 97 &&
++		    values[i] * 100 <= median * 103)
++			agree++;
++	*ratio = median;
++	return agree >= 4 ? 0 : -ENODATA;
++}
++
++static int ps5_sample_cores(const unsigned int cpus[16], u32 ratios[16],
++			    unsigned int pass, int fw)
++{
++	int i, attempt, valid, quality;
++	long ret;
++	u32 values[PS5_MAP_SAMPLES];
++	struct ps5_counter_sample s;
++
++	/* ps5_map_cores holds cpus_read_lock throughout. */
++	for (i = 0; i < 16; i++) {
++		valid = 0;
++		for (attempt = 0; attempt < PS5_MAP_MAX_SAMPLES; attempt++) {
++			memset(&s, 0, sizeof(s));
++			ret = work_on_cpu(cpus[i], ps5_sample_ratio, &s);
++			pr_info("ps5-percore: counter pass=%u fw=%d cpu=%u sample=%d ret=%ld stage=%d aperf=%llu mperf=%llu elapsed_ns=%llu ratio=%u\n",
++				pass, fw, cpus[i], attempt + 1, ret, s.stage,
++				(unsigned long long)s.da, (unsigned long long)s.dm,
++				(unsigned long long)s.elapsed_ns, s.ratio);
++			if (ret && ret != -ERANGE)
++				return ret;
++			if (!ret)
++				values[valid++] = s.ratio;
++			if (valid == PS5_MAP_SAMPLES)
++				break;
++		}
++		if (valid != PS5_MAP_SAMPLES) {
++			pr_warn("ps5-percore: quality pass=%u fw=%d cpu=%u valid=%d ret=%d\n",
++				pass, fw, cpus[i], valid, -ENODATA);
++			return -ENODATA;
++		}
++		quality = ps5_sample_median(values, &ratios[i]);
++		pr_info("ps5-percore: median pass=%u fw=%d cpu=%u valid=%d values=%u,%u,%u,%u,%u ratio=%u ret=%d\n",
++			pass, fw, cpus[i], valid, values[0], values[1], values[2],
++			values[3], values[4], ratios[i], quality);
++		if (quality)
++			return quality;
++	}
++	return 0;
++}
++
++/* Pure classifier: a unique SMT pair must slow by roughly P1/P0 (0.8),
++ * all other threads must stay close to their own P0 measurements.
++ * Conservative rejection is preferable to guessing a mapping.
++ */
++static int ps5_classify_pair(const u32 base[16], const u32 observed[16])
++{
++	int i, found = -1;
++
++	for (i = 0; i < 16; i += 2) {
++		u32 a, b;
++
++		if (!base[i] || !base[i + 1])
++			return -ENODATA;
++		a = observed[i] * 1000 / base[i];
++		b = observed[i + 1] * 1000 / base[i + 1];
++		if (a >= 700 && a <= 890 && b >= 700 && b <= 890) {
++			if (found >= 0)
++				return -ENODATA;
++			found = i / 2;
++		} else if (a < 920 || a > 1080 || b < 920 || b > 1080) {
++			return -ENODATA;
++		}
++	}
++	return found < 0 ? -ENODATA : found;
++}
++
++/* An accepted restoration request may precede settled readback. Never
++ * resend a write here. Recheck only a clean mismatch, never a transport
++ * error or firmware rejection; persistent mismatch remains fatal.
++ */
++static int ps5_verify_restored(void)
++{
++	int ret, attempt;
++
++	for (attempt = 0; attempt < 4; attempt++) {
++		if (attempt)
++			usleep_range(5000, 6000);
++		ret = ps5_mp1_percore_verify(0);
++		pr_info("ps5-percore: restore verify attempt=%d ret=%d\n",
++			attempt + 1, ret);
++		if (ret != -EUCLEAN)
++			return ret;
++	}
++	return ret;
++}
++
++/* A pass may request a fresh measurement only after P0 is verified.
++ * Firmware failures never set retry. Candidate mappings are not published.
++ */
++static int ps5_map_pass(const unsigned int cpus[16], unsigned int pass,
++			bool *retry)
++{
++	u32 base[16], observed[16], used = 0;
++	unsigned int fw, j, pairs[8];
++	int ret, pair, restore, sample, set_ret;
++
++	*retry = false;
++	ret = ps5_mp1_percore_prepare();
++	if (ret)
++		return ret == -EOPNOTSUPP && pass == 1 ? ret : -EIO;
++	/* A retry starts at the already verified P0; do not resend it. */
++	if (pass == 1) {
++		ret = ps5_mp1_percore_set(0xff, 0);
++		if (ret)
++			return -EIO;
++		usleep_range(2000, 3000);
++	}
++	ret = ps5_mp1_percore_verify(0);
++	if (ret)
++		return -EIO;
++	ret = ps5_sample_cores(cpus, base, pass, -1);
++	if (ret) {
++		pr_warn("ps5-percore: baseline sampling failed pass=%u ret=%d; P0 verified\n",
++			pass, ret);
++		*retry = ret == -ENODATA;
++		return -ENODATA;
++	}
++	for (fw = 0; fw < 8; fw++) {
++		set_ret = ps5_mp1_percore_set(BIT(fw), 1);
++		ret = set_ret;
++		if (!ret) {
++			usleep_range(2000, 3000);
++			ret = ps5_mp1_percore_verify(BIT(fw));
++		}
++		sample = 0;
++		if (!ret)
++			sample = ps5_sample_cores(cpus, observed, pass, fw);
++		/* Always restore before using or rejecting a mapping. Checked
++		 * transport blocks writes after a latched fault.
++		 */
++		restore = ps5_mp1_percore_set(0xff, 0);
++		if (!restore) {
++			usleep_range(2000, 3000);
++			restore = ps5_verify_restored();
++		}
++		if (restore) {
++			pr_err("ps5-percore: restoration failed pass=%u fw=%u ret=%d\n",
++				pass, fw, restore);
++			return -EIO;
++		}
++		if (ret) {
++			pr_warn("ps5-percore: firmware set/readback failed pass=%u fw=%u ret=%d; restored\n",
++				pass, fw, ret);
++			/* A clean mismatch may retain the shared policy, but
++			 * firmware rejection/transport error is not a retry.
++			 */
++			return !set_ret && ret == -EUCLEAN ? -ENODATA : -EIO;
++		}
++		if (sample) {
++			pr_warn("ps5-percore: sampling failed pass=%u fw=%u ret=%d; restored\n",
++				pass, fw, sample);
++			*retry = sample == -ENODATA;
++			return -ENODATA;
++		}
++		for (j = 0; j < 16; j += 2)
++			pr_info("ps5-percore: sample pass=%u fw=%u cpus=%u,%u base=%u,%u observed=%u,%u\n",
++				pass, fw, cpus[j], cpus[j+1], base[j], base[j+1],
++				observed[j], observed[j+1]);
++		pair = ps5_classify_pair(base, observed);
++		if (pair < 0 || (used & BIT(pair))) {
++			pr_warn("ps5-percore: classification miss pass=%u fw=%u pair=%d used=0x%x; restored\n",
++				pass, fw, pair, used);
++			*retry = true;
++			return -ENODATA;
++		}
++		used |= BIT(pair);
++		pairs[fw] = pair;
++		pr_info("ps5-percore: candidate pass=%u fw=%u cpus=%u,%u restored=1\n",
++			pass, fw, cpus[pair * 2], cpus[pair * 2 + 1]);
++	}
++	if (used != 0xff)
++		return -ENODATA;
++	for (fw = 0; fw < 8; fw++) {
++		pair = pairs[fw];
++		percore_mask[cpus[pair * 2]] = BIT(fw);
++		percore_mask[cpus[pair * 2 + 1]] = BIT(fw);
++		pr_info("ps5-percore: map fw=%u mask=0x%02x cpus=%u,%u restored=1\n",
++			fw, (unsigned int)BIT(fw), cpus[pair * 2], cpus[pair * 2 + 1]);
++	}
++	return 0;
++}
++
++static int ps5_map_cores(void)
++{
++	unsigned int cpus[16], cpu, sibling, n = 0, pass = 0;
++	u64 start = ktime_get_ns();
++	bool retry;
++	int ret;
++
++	if (!boot_cpu_has(X86_FEATURE_APERFMPERF))
++		return -EOPNOTSUPP;
++	/* CPU hotplug cannot change the set during the mapping experiment. */
++	cpus_read_lock();
++	if (num_online_cpus() != 16 || !cpumask_equal(cpu_online_mask, cpu_present_mask)) {
++		ret = -EOPNOTSUPP;
++		goto unlock;
++	}
++	for_each_online_cpu(cpu) {
++		const struct cpumask *siblings = topology_sibling_cpumask(cpu);
++
++		if (cpumask_weight(siblings) != 2 ||
++		    !cpumask_test_cpu(cpu, siblings) ||
++		    !cpumask_subset(siblings, cpu_online_mask)) {
++			ret = -EOPNOTSUPP;
++			goto unlock;
++		}
++		if (cpumask_first(siblings) != cpu)
++			continue;
++		sibling = cpumask_next(cpu, siblings);
++		if (sibling >= nr_cpu_ids || n >= 16 ||
++		    !cpumask_equal(siblings, topology_sibling_cpumask(sibling))) {
++			ret = -EOPNOTSUPP;
++			goto unlock;
++		}
++		cpus[n++] = cpu;
++		cpus[n++] = sibling;
++	}
++	if (n != 16) {
++		ret = -EOPNOTSUPP;
++		goto unlock;
++	}
++	for (pass = 1; pass <= 2; pass++) {
++		ret = ps5_map_pass(cpus, pass, &retry);
++		pr_info("ps5-percore: pass=%u ret=%d retry=%u\n",
++			pass, ret, (unsigned int)(retry && pass == 1));
++		if (!retry || pass == 2)
++			break;
++		/* No tentative mapping is carried into the fresh baseline. */
++		memset(percore_mask, 0, sizeof(percore_mask));
++	}
++	if (!ret)
++		percore_active = true;
++unlock:
++	cpus_read_unlock();
++	if (ret)
++		memset(percore_mask, 0, sizeof(percore_mask));
++	pr_info("ps5-percore: mapping passes=%u ret=%d elapsed_ns=%llu\n",
++		pass, ret, (unsigned long long)(ktime_get_ns() - start));
++	return ret;
++}
++
+ 
+ #define PS5_TRANSITION_LATENCY_NS	50000
+ 
+ static struct cpufreq_frequency_table ps5_freq_table[] = {
+-	{ .flags = CPUFREQ_BOOST_FREQ, .driver_data = 0xff, .frequency = 3500000 },
++	{ .flags = CPUFREQ_BOOST_FREQ, .driver_data = 0xff, .frequency = PS5_UM_CPU_MAX_MHZ * 1000 },
+ 	{ .flags = CPUFREQ_BOOST_FREQ, .driver_data = 0xff, .frequency = 3400000 },
+ 	{ .flags = CPUFREQ_BOOST_FREQ, .driver_data = 0xff, .frequency = 3300000 },
+-	{ .driver_data = 0, .frequency = 3200000 },
++	{ .driver_data = 0, .frequency = PS5_UM_CPU_MIN_MHZ * 1000 },
+ 	{ .driver_data = 1, .frequency = 2560000 },
+ 	{ .driver_data = 2, .frequency = 2327000 },
+ 	{ .driver_data = 3, .frequency = 1969000 },
+@@ -35,50 +374,82 @@
+ 	{ .frequency = CPUFREQ_TABLE_END },
+ };
+ 
+-static int ps5_cpufreq_set_pstate(u32 pstate)
++static int ps5_cpufreq_set_policy_pstate(struct cpufreq_policy *policy, u32 pstate)
+ {
+-	u32 arg = PS5_CORE_MASK_ALL | FIELD_PREP(PS5_PSTATE_MASK, pstate);
++	if (percore_active) {
++		if (!percore_mask[policy->cpu])
++			return -ENODEV;
++		return ps5_mp1_percore_set(percore_mask[policy->cpu], pstate);
++	}
++	return ps5_mp1_set_cpu_pstate(pstate);
++}
+ 
+-	return ps5_mp1_send(PS5_SMU_MSG_SET_PSTATE, arg, NULL);
++/* Per-core selection and legacy Universal Mode are mutually exclusive.
++ * Use the same admission rule for table exposure, boost toggles and targets.
++ * The transport retains its own independent inhibition checks.
++ */
++static bool ps5_cpufreq_boost_available(void)
++{
++	return !percore_active && !ps5_mp1_universal_inhibited();
+ }
+ 
+ static int ps5_cpufreq_target_index(struct cpufreq_policy *policy,
+ 				    unsigned int index)
+ {
+-	u32 pstate = ps5_freq_table[index].driver_data;
++	u32 pstate = policy->freq_table[index].driver_data;
+ 
+-	if (pstate == 0xff)
+-		return mp1_boost_enter(PS5_CPU_MHZ_FLOOR, PS5_CPU_MHZ_CEIL,
+-					PS5_GPU_MHZ_FLOOR, PS5_GPU_MHZ_CEIL);
++	if (pstate == 0xff) {
++		if (!ps5_cpufreq_boost_available())
++			return -EOPNOTSUPP;
++		return ps5_mp1_enter_default_boost();
++	}
+ 
+-	return ps5_cpufreq_set_pstate(pstate);
++	return ps5_cpufreq_set_policy_pstate(policy, pstate);
+ }
+ 
+ static int ps5_cpufreq_set_boost(struct cpufreq_policy *policy, int state)
+ {
+-	policy->cpuinfo.max_freq = (state ? PS5_CPU_MHZ_CEIL : PS5_CPU_MHZ_FLOOR) * 1000;
++	if (state && !ps5_cpufreq_boost_available())
++		return -EOPNOTSUPP;
++
++	policy->cpuinfo.max_freq = (state ? PS5_UM_CPU_MAX_MHZ : PS5_UM_CPU_MIN_MHZ) * 1000;
+ 
+ 	return 0;
+ }
+ 
+ static int ps5_cpufreq_cpu_init(struct cpufreq_policy *policy)
+ {
++	unsigned int cpu;
+ 	int ret;
+ 
+-	ret = ps5_cpufreq_set_pstate(0);
++	ret = ps5_cpufreq_set_policy_pstate(policy, 0);
+ 	if (ret)
+ 		return ret;
+ 
+-	cpumask_copy(policy->cpus, cpu_present_mask);
++	if (percore_active) {
++		/* Keep both mapped siblings in related_cpus even across hotplug. */
++		cpumask_clear(policy->cpus);
++		for_each_present_cpu(cpu)
++			if (percore_mask[cpu] == percore_mask[policy->cpu])
++				cpumask_set_cpu(cpu, policy->cpus);
++	} else {
++		cpumask_copy(policy->cpus, cpu_present_mask);
++	}
++	/* Entries before P0 are aliases for Universal Mode, not discrete clocks.
++	 * Exclude them from this boot's advertised policy when entry is blocked.
++	 */
+ 	policy->freq_table = ps5_freq_table;
++	if (!ps5_cpufreq_boost_available())
++		while (policy->freq_table->flags & CPUFREQ_BOOST_FREQ)
++			policy->freq_table++;
+ 	policy->cpuinfo.transition_latency = PS5_TRANSITION_LATENCY_NS;
+ 	/*
+ 	 * Every change is a mailbox request to MP1. From the latency alone schedutil would re-evaluate every
+ 	 * 75 us: hundreds of requests a second at idle, its kthread the busiest task, the cores never at the floor.
+ 	 */
+ 	policy->transition_delay_us = 10 * USEC_PER_MSEC;
+-	policy->boost_supported = true;
+-	policy->cur = PS5_CPU_MHZ_FLOOR * 1000;
++	policy->boost_supported = ps5_cpufreq_boost_available();
++	policy->cur = PS5_UM_CPU_MIN_MHZ * 1000;
+ 
+ 	return 0;
+ }
+@@ -96,8 +467,12 @@
+ static int __init ps5_cpufreq_init(void)
+ {
+ 	struct pci_dev *pdev = NULL;
++	bool oberon = false;
++	int ret;
+ 
+ 	while ((pdev = pci_get_class(PCI_CLASS_DISPLAY_VGA << 8, pdev))) {
++		if (pdev->vendor == PCI_VENDOR_ID_ATI && pdev->device == 0x13fb && !pdev->revision)
++			oberon = true;
+ 		/* The Pro's MP1 never answers P-state requests: the mailbox stays busy, GPU clocks included */
+ 		if (pdev->vendor == PCI_VENDOR_ID_ATI && ps5_is_viola(pdev->device)) {
+ 			pci_dev_put(pdev);
+@@ -106,10 +481,23 @@
+ 		}
+ 	}
+ 
+-	pr_info("Strawberry was here\n");
++	if (per_core && oberon) {
++		ret = ps5_map_cores();
++		if (ret == -ENODATA || ret == -EOPNOTSUPP)
++			pr_warn("ps5-percore: mapping unavailable ret=%d; shared policy retained\n", ret);
++		else if (ret) {
++			pr_err("ps5-percore: unsafe prerequisite/restoration ret=%d; CPUfreq not registered\n", ret);
++			return ret;
++		}
++	}
++	pr_info("ps5-percore: active=%u\n", (unsigned int)percore_active);
+ 	return cpufreq_register_driver(&ps5_cpufreq_driver);
+ }
+-module_init(ps5_cpufreq_init);
++/* MP1 is built in and initializes at device_initcall level. The opt-in
++ * core mapping requires its initialization exit and BAPM programming first.
++ * Register after device initcalls, independent of link order.
++ */
++late_initcall(ps5_cpufreq_init);
+ 
+ static void __exit ps5_cpufreq_exit(void)
+ {

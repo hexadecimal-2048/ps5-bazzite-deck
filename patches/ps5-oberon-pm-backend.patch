@@ -1,0 +1,474 @@
+diff --git a/drivers/ps5/oberon_pm.c b/drivers/ps5/oberon_pm.c
+new file mode 100644
+index 000000000..5f411aaca36b
+--- /dev/null
++++ b/drivers/ps5/oberon_pm.c
+@@ -0,0 +1,458 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Oberon platform PM telemetry. Policy and MP1 transport remain separate. */
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/ps5.h>
++
++struct oberon_pm_sample {
++	unsigned long stamp;
++	u32 value;
++	bool valid;
++};
++
++/* No background polling. Lock order: caller lifetime guard -> cache -> MP1.
++ * Firmware policy never acquires the cache while holding the mailbox lock.
++ */
++static DEFINE_MUTEX(oberon_pm_lock);
++static struct oberon_pm_sample samples[PS5_OBERON_PM_CHANNEL_COUNT];
++/* Preserve independent GFX failure and shared rail failure interlocks. */
++static bool gfx_failed;
++static bool rail_failed;
++static struct ps5_oberon_rail_pair rail_pair;
++static unsigned long rail_pair_stamp;
++static bool rail_pair_valid;
++/* Raw sequential research data is deliberately not promoted to normal hwmon. */
++static struct ps5_oberon_pm_snapshot research_snapshot;
++static unsigned long research_stamp;
++static bool research_valid;
++/* Firmware identity is separate from dynamic telemetry. Failed probes
++ * remain latched across resume; a successful result is invalidated then.
++ */
++static u32 smu_version_raw;
++static bool smu_version_valid;
++static bool smu_version_failed;
++
++/* Caller holds the cache mutex. Preserve per-channel rejection policy:
++ * legacy samples latch every error, identity-gated live samples do not
++ * latch a local access denial or unsupported result. Publish only on success.
++ */
++static int oberon_pm_refresh(struct oberon_pm_sample *sample, bool *failed,
++                             unsigned int ttl, int (*query)(u32 *),
++                             u32 min_value, u32 max_value, bool latch_all,
++                             u32 *value)
++{
++	u32 raw;
++	int ret;
++
++	lockdep_assert_held(&oberon_pm_lock);
++	if (*failed)
++		return -EIO;
++	if (!sample->valid || time_after_eq(jiffies,
++				sample->stamp + msecs_to_jiffies(ttl))) {
++		ret = query(&raw);
++		if (!ret && (raw < min_value || raw > max_value))
++			ret = -ERANGE;
++		if (ret) {
++			sample->valid = false;
++			if (latch_all || (ret != -EACCES && ret != -EOPNOTSUPP))
++				*failed = true;
++			return ret;
++		}
++		sample->value = raw;
++		sample->stamp = jiffies;
++		sample->valid = true;
++	}
++	*value = sample->value;
++	return 0;
++}
++
++static int oberon_pm_query_cpu_rail(u32 *value)
++{
++	return ps5_mp1_query_oberon_rail(false, value);
++}
++
++static int oberon_pm_query_gpu_rail(u32 *value)
++{
++	return ps5_mp1_query_oberon_rail(true, value);
++}
++
++/* Passive accessor: never sends a mailbox command. */
++int ps5_oberon_pm_cached_version(u32 *raw)
++{
++	int ret = 0;
++
++	if (!raw)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (ps5_mp1_uses_viola_fw())
++		ret = -EOPNOTSUPP;
++	else if (smu_version_failed)
++		ret = -EIO;
++	else if (!smu_version_valid)
++		ret = -ENODATA;
++	else
++		*raw = smu_version_raw;
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++/* Explicit root-only research path; no periodic or boot-time probing. */
++int ps5_oberon_pm_probe_version(u32 *raw)
++{
++	u32 value;
++	int ret = 0;
++
++	if (!raw)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (ps5_mp1_uses_viola_fw()) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (!ps5_mp1_oberon_research_enabled()) {
++		ret = -EACCES;
++		goto out;
++	}
++	if (smu_version_failed) {
++		ret = -EIO;
++		goto out;
++	}
++	if (!smu_version_valid) {
++		ret = ps5_mp1_query_oberon_smu_version(&value);
++		if (!ret && (!value || value == (u32)~0U))
++			ret = -ERANGE;
++		if (ret) {
++			/* A missing opt-in is not a failed mailbox transaction. */
++			if (ret != -EACCES && ret != -EOPNOTSUPP)
++				smu_version_failed = true;
++			ps5_mp1_oberon_research_disable();
++			goto out;
++		}
++		smu_version_raw = value;
++		smu_version_valid = true;
++	}
++	*raw = smu_version_raw;
++out:
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++/* Independent one-shot readbacks on this verified firmware. The rejected
++ * feature candidate is disabled. Raw results are snapshots,
++ * not live telemetry. Resume invalidates them without re-arming any query.
++ * A failed transaction closes the research gate and latches this group.
++ */
++struct oberon_pm_discovery {
++	u32 raw;
++	bool attempted;
++	bool valid;
++};
++static struct oberon_pm_discovery discovery[PS5_OBERON_CANDIDATE_COUNT];
++static bool discovery_failed;
++static struct oberon_pm_sample soc_sample;
++static bool soc_failed;
++static struct oberon_pm_sample df_sample;
++static bool df_failed;
++
++int ps5_oberon_pm_cached_candidate(enum ps5_oberon_pm_candidate candidate, u32 *raw)
++{
++	int ret = 0;
++
++	if (!raw || (unsigned int)candidate >= PS5_OBERON_CANDIDATE_COUNT)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (ps5_mp1_uses_viola_fw())
++		ret = -EOPNOTSUPP;
++	else if (!discovery[candidate].valid)
++		ret = -ENODATA;
++	else
++		*raw = discovery[candidate].raw;
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++int ps5_oberon_pm_probe_candidate(enum ps5_oberon_pm_candidate candidate, u32 *raw)
++{
++	struct oberon_pm_discovery *entry;
++	u32 value;
++	int ret = 0;
++
++	if (!raw || (unsigned int)candidate >= PS5_OBERON_CANDIDATE_COUNT)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (ps5_mp1_uses_viola_fw()) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (!ps5_mp1_oberon_research_enabled()) {
++		ret = -EACCES;
++		goto out;
++	}
++	if (!smu_version_valid || smu_version_failed || smu_version_raw != 0x00335a00) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	/* Preserve the old ABI, but never retry the R16 rejected command.
++	 * A local unsupported result is not a failed mailbox transaction.
++	 */
++	if (candidate == PS5_OBERON_CANDIDATE_FEATURES_ARG0) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (discovery_failed || (candidate == PS5_OBERON_CANDIDATE_SOC_CLOCK && soc_failed)) {
++		ret = -EIO;
++		goto out;
++	}
++	entry = &discovery[candidate];
++	if (entry->attempted) {
++		if (!entry->valid) {
++			ret = -EALREADY;
++			goto out;
++		}
++		*raw = entry->raw;
++		goto out;
++	}
++	entry->attempted = true;
++	ret = ps5_mp1_query_oberon_candidate(candidate, &value);
++	if (ret) {
++		discovery_failed = true;
++		ps5_mp1_oberon_research_disable();
++		goto out;
++	}
++	entry->raw = value;
++	entry->valid = true;
++	*raw = value;
++out:
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++/* Live sampling of the already accepted 0x11/0 readback. No new probe
++ * at boot, and no automatic opening of the general research gate.
++ * Identity must be established by the explicit version probe after boot/resume.
++ * The range check is a sanity bound, not a calibration of the clock domain.
++ */
++int ps5_oberon_pm_read_socclk(u32 *mhz)
++{
++	int ret = 0;
++
++	if (!mhz)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (ps5_mp1_uses_viola_fw()) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (soc_failed || discovery_failed || smu_version_failed) {
++		ret = -EIO;
++		goto out;
++	}
++	if (!smu_version_valid || smu_version_raw != 0x00335a00) {
++		ret = -ENODATA;
++		goto out;
++	}
++	ret = oberon_pm_refresh(&soc_sample, &soc_failed, 1000,
++				ps5_mp1_query_oberon_socclk, 1, 10000, false, mhz);
++out:
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++/* Separate cached DF state, not a measured memory or fabric frequency.
++ * Only known firmware, no automatic research gate or policy writes.
++ */
++int ps5_oberon_pm_read_df(u32 *value)
++{
++	int ret = 0;
++
++	if (!value)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (ps5_mp1_uses_viola_fw()) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (df_failed || smu_version_failed) {
++		ret = -EIO;
++		goto out;
++	}
++	if (!smu_version_valid || smu_version_raw != 0x00335a00) {
++		ret = -ENODATA;
++		goto out;
++	}
++	ret = oberon_pm_refresh(&df_sample, &df_failed, 1000,
++				ps5_mp1_query_oberon_df_live, 0, (u32)~0U, false, value);
++out:
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++/* Sequential, all-or-nothing publication; never claim atomic firmware
++ * sampling or calibrated electrical units. Preserve the shared rail latch.
++ */
++int ps5_oberon_pm_read_rails(struct ps5_oberon_rail_pair *out)
++{
++	struct ps5_oberon_rail_pair next = {};
++	int ret = 0;
++
++	if (!out)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (ps5_mp1_uses_viola_fw()) {
++		ret = -EOPNOTSUPP;
++		goto done;
++	}
++	if (rail_failed || smu_version_failed) {
++		ret = -EIO;
++		goto done;
++	}
++	if (!smu_version_valid || smu_version_raw != 0x00335a00) {
++		ret = -ENODATA;
++		goto done;
++	}
++	if (!rail_pair_valid || time_after_eq(jiffies,
++			rail_pair_stamp + msecs_to_jiffies(1000))) {
++		next.start_ns = ktime_get_ns();
++		ret = ps5_mp1_query_oberon_rail_live(false, &next.cpu);
++		if (!ret && (next.cpu < 100 || next.cpu > 2000))
++			ret = -ERANGE;
++		if (ret)
++			goto fail;
++		ret = ps5_mp1_query_oberon_rail_live(true, &next.gpu);
++		if (!ret && (next.gpu < 100 || next.gpu > 2000))
++			ret = -ERANGE;
++		if (ret)
++			goto fail;
++		next.end_ns = ktime_get_ns();
++		rail_pair = next;
++		rail_pair_stamp = jiffies;
++		rail_pair_valid = true;
++	}
++	*out = rail_pair;
++	goto done;
++fail:
++	rail_pair_valid = false;
++	if (ret != -EACCES && ret != -EOPNOTSUPP)
++		rail_failed = true;
++done:
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++int ps5_oberon_pm_read(enum ps5_oberon_pm_channel channel, u32 *value)
++{
++	struct oberon_pm_sample *sample;
++	bool gfx, *failed;
++	unsigned int ttl;
++	int ret = 0;
++
++	if ((unsigned int)channel >= PS5_OBERON_PM_CHANNEL_COUNT || !value)
++		return -EINVAL;
++	if (ps5_mp1_uses_viola_fw())
++		return -EOPNOTSUPP;
++	gfx = channel == PS5_OBERON_PM_GFXCLK_MHZ;
++	failed = gfx ? &gfx_failed : &rail_failed;
++	ttl = gfx ? 250 : 1000;
++	sample = &samples[channel];
++
++	mutex_lock(&oberon_pm_lock);
++	ret = oberon_pm_refresh(sample, failed, ttl,
++			gfx ? ps5_mp1_query_gfxclk :
++			(channel == PS5_OBERON_PM_GPU_RAIL_RAW ?
++			 oberon_pm_query_gpu_rail : oberon_pm_query_cpu_rail),
++			gfx ? 1 : 100, gfx ? 10000 : 2000, true, value);
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ps5_oberon_pm_read);
++
++/* Explicit research read only, same twelve fixed calls as R12. The cache
++ * is shared with the platform backend lifetime, but raw readings are not
++ * substituted for the normal range-checked per-channel hwmon samples.
++ */
++int ps5_oberon_pm_read_snapshot(struct ps5_oberon_pm_snapshot *out)
++{
++	struct ps5_oberon_pm_snapshot next = {};
++	unsigned int i;
++	int ret = 0;
++
++	if (!out)
++		return -EINVAL;
++	mutex_lock(&oberon_pm_lock);
++	if (!ps5_mp1_oberon_research_enabled()) {
++		ret = -EACCES;
++		goto out;
++	}
++	if (ps5_mp1_uses_viola_fw()) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	if (!research_valid || time_after_eq(jiffies,
++			 research_stamp + msecs_to_jiffies(1000))) {
++		next.start_ns = ktime_get_ns();
++		for (i = 0; i < 8; i++) {
++			ret = ps5_mp1_query_oberon_core_pstate(i, &next.cores[i]);
++			if (ret)
++				goto fail;
++		}
++		ret = ps5_mp1_query_oberon_df_pstate(&next.df);
++		if (ret)
++			goto fail;
++		ret = ps5_mp1_query_oberon_rail(false, &next.cpu);
++		if (ret)
++			goto fail;
++		ret = ps5_mp1_query_oberon_rail(true, &next.gpu);
++		if (ret)
++			goto fail;
++		ret = ps5_mp1_query_gfxclk(&next.gfx);
++		if (ret)
++			goto fail;
++		next.end_ns = ktime_get_ns();
++		research_snapshot = next;
++		research_stamp = jiffies;
++		research_valid = true;
++	}
++	*out = research_snapshot;
++	goto out;
++fail:
++	research_valid = false;
++	ps5_mp1_oberon_research_disable();
++out:
++	mutex_unlock(&oberon_pm_lock);
++	return ret;
++}
++
++void ps5_oberon_pm_invalidate(void)
++{
++	unsigned int i;
++
++	mutex_lock(&oberon_pm_lock);
++	for (i = 0; i < PS5_OBERON_PM_CHANNEL_COUNT; i++)
++		samples[i].valid = false;
++	research_valid = false;
++	soc_sample.valid = false;
++	df_sample.valid = false;
++	rail_pair_valid = false;
++	smu_version_valid = false;
++	for (i = 0; i < PS5_OBERON_CANDIDATE_COUNT; i++)
++		discovery[i].valid = false;
++	/* Resume invalidates data, not fault interlocks. */
++	mutex_unlock(&oberon_pm_lock);
++}
++
++/* Retain the old exported API for any existing caller. */
++int ps5_mp1_oberon_gfxclk_cached(u32 *mhz)
++{
++	return ps5_oberon_pm_read(PS5_OBERON_PM_GFXCLK_MHZ, mhz);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_oberon_gfxclk_cached);
++
++void ps5_mp1_oberon_gfxclk_invalidate(void)
++{
++	mutex_lock(&oberon_pm_lock);
++	samples[PS5_OBERON_PM_GFXCLK_MHZ].valid = false;
++	mutex_unlock(&oberon_pm_lock);
++}
+diff --git a/drivers/ps5/Makefile b/drivers/ps5/Makefile
+index 0daaef6f23e7..655cbf3bfa78 100644
+--- a/drivers/ps5/Makefile
++++ b/drivers/ps5/Makefile
+@@ -1,4 +1,4 @@
+ obj-y += spcie.o tpcie.o hdmi.o mp1.o buzzer.o svm.o vmenter.o fan.o ps5-cec.o usbc_dp.o
+-obj-y += gpufreq.o
++obj-y += gpufreq.o oberon_pm.o
+ obj-y += led/
+ obj-y += ps5_rtc.o

@@ -1,0 +1,261 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+index 0bb828504cd5..99cf3327c3db 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+@@ -464,6 +464,58 @@
+ 	mutex_unlock(&adev->vcn.workload_profile_mutex);
+ }
+ 
++#ifdef CONFIG_X86_PS5
++static bool ps5_vcn_idle_guard;
++module_param_named(ps5_vcn_idle_guard, ps5_vcn_idle_guard, bool, 0444);
++MODULE_PARM_DESC(ps5_vcn_idle_guard, "Oberon: recheck VCN idle work under the PG lock");
++#endif
++
++#ifdef CONFIG_X86_PS5
++static bool ps5_vcn_wake_guard;
++module_param_named(ps5_vcn_wake_guard, ps5_vcn_wake_guard, bool, 0444);
++MODULE_PARM_DESC(ps5_vcn_wake_guard, "Oberon VCN2: reject submissions after failed software wake");
++/* Conservative boot-lifetime latch for the original Oberon device. */
++static bool ps5_vcn_wake_failed;
++static const struct kernel_param_ops ps5_vcn_wake_failed_ops = {
++	.get = param_get_bool,
++};
++module_param_cb(ps5_vcn_wake_failed, &ps5_vcn_wake_failed_ops,
++		&ps5_vcn_wake_failed, 0444);
++
++static bool amdgpu_vcn_wake_guard_enabled(struct amdgpu_device *adev)
++{
++	return ps5_vcn_wake_guard && amdgpu_is_oberon_research_device(adev) &&
++		adev->pdev->revision == 0 &&
++		amdgpu_ip_version(adev, UVD_HWIP, 0) == IP_VERSION(2, 0, 3);
++}
++#endif
++
++static bool amdgpu_vcn_oberon_idle_guard(struct amdgpu_device *adev)
++{
++#ifdef CONFIG_X86_PS5
++	return ps5_vcn_idle_guard && amdgpu_is_oberon_research_device(adev) &&
++		adev->pdev->revision == 0 && !adev->no_hw_access &&
++		amdgpu_ip_version(adev, UVD_HWIP, 0) == IP_VERSION(2, 0, 3) &&
++		!(adev->pg_flags & (AMD_PG_SUPPORT_VCN | AMD_PG_SUPPORT_VCN_DPG));
++#else
++	return false;
++#endif
++}
++
++/* Called with vcn_pg_lock held; no new MMIO or firmware commands. */
++static bool amdgpu_vcn_idle_recheck(struct amdgpu_vcn_inst *vinst)
++{
++	unsigned int j;
++
++	if (atomic_read(&vinst->total_submission_cnt) ||
++	    amdgpu_fence_count_emitted(&vinst->ring_dec))
++		return false;
++	for (j = 0; j < vinst->num_enc_rings; j++)
++		if (amdgpu_fence_count_emitted(&vinst->ring_enc[j]))
++			return false;
++	return true;
++}
++
+ static void amdgpu_vcn_idle_work_handler(struct work_struct *work)
+ {
+ 	struct amdgpu_vcn_inst *vcn_inst =
+@@ -496,9 +548,30 @@
+ 	fences += fence[i];
+ 
+ 	if (!fences && !atomic_read(&vcn_inst->total_submission_cnt)) {
++		int ret;
++
+ 		mutex_lock(&vcn_inst->vcn_pg_lock);
+-		vcn_inst->set_pg_state(vcn_inst, AMD_PG_STATE_GATE);
++#ifdef CONFIG_X86_PS5
++		if (amdgpu_vcn_wake_guard_enabled(adev) &&
++		    READ_ONCE(ps5_vcn_wake_failed)) {
++			mutex_unlock(&vcn_inst->vcn_pg_lock);
++			return;
++		}
++#endif
++		if (amdgpu_vcn_oberon_idle_guard(adev) &&
++		    !amdgpu_vcn_idle_recheck(vcn_inst)) {
++			mutex_unlock(&vcn_inst->vcn_pg_lock);
++			/* Revisit after outstanding work has had time to complete. */
++			schedule_delayed_work(&vcn_inst->idle_work, VCN_IDLE_TIMEOUT);
++			return;
++		}
++		ret = vcn_inst->set_pg_state(vcn_inst, AMD_PG_STATE_GATE);
+ 		mutex_unlock(&vcn_inst->vcn_pg_lock);
++		if (amdgpu_vcn_oberon_idle_guard(adev) && ret) {
++			dev_warn_ratelimited(adev->dev,
++				"ps5-vcn-idle: stop failed ret=%d\n", ret);
++			return;
++		}
+ 		amdgpu_vcn_put_profile(adev);
+ 
+ 	} else {
+@@ -542,6 +615,57 @@
+ 	}
+ 	mutex_unlock(&vcn_inst->vcn_pg_lock);
+ 	amdgpu_vcn_get_profile(adev);
++}
++
++/* Only VCN2 ring tables opt into this checked callback. Preserve the old
++ * callback and DPG behavior for all other devices. No electrical PG here.
++ */
++int amdgpu_vcn_ring_begin_use_checked(struct amdgpu_ring *ring)
++{
++#ifdef CONFIG_X86_PS5
++	struct amdgpu_device *adev = ring->adev;
++	struct amdgpu_vcn_inst *vinst = &adev->vcn.inst[ring->me];
++	bool waking;
++	int ret;
++
++	if (!amdgpu_vcn_wake_guard_enabled(adev))
++		return 1;
++	if (adev->no_hw_access)
++		return -ENODEV;
++	if (!amdgpu_vcn_oberon_idle_guard(adev))
++		return -EOPNOTSUPP;
++	if (READ_ONCE(ps5_vcn_wake_failed))
++		return -EIO;
++
++	if (!atomic_fetch_inc(&vinst->total_submission_cnt))
++		cancel_delayed_work_sync(&vinst->idle_work);
++
++	mutex_lock(&vinst->vcn_pg_lock);
++	if (READ_ONCE(ps5_vcn_wake_failed)) {
++		ret = -EIO;
++		goto fail;
++	}
++	waking = vinst->cur_state == AMD_PG_STATE_GATE;
++	ret = vinst->set_pg_state(vinst, AMD_PG_STATE_UNGATE);
++	if (ret) {
++		WRITE_ONCE(ps5_vcn_wake_failed, true);
++		dev_err(adev->dev, "ps5-vcn-wake: start failed ret=%d; submission blocked until reboot\n", ret);
++		goto fail;
++	}
++	mutex_unlock(&vinst->vcn_pg_lock);
++	amdgpu_vcn_get_profile(adev);
++	if (waking)
++		dev_info(adev->dev, "ps5-vcn-wake: checked start ret=0\n");
++	return 0;
++
++fail:
++	atomic_dec(&vinst->total_submission_cnt);
++	mutex_unlock(&vinst->vcn_pg_lock);
++	/* No end_use, profile acquisition or idle retry on failed admission. */
++	return ret < 0 ? ret : -EIO;
++#else
++	return 1;
++#endif
+ }
+ 
+ void amdgpu_vcn_ring_end_use(struct amdgpu_ring *ring)
+diff --git a/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c b/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c
+index 460784b03ee1..0fdd83b8c323 100644
+--- a/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/vcn_v2_0.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <linux/firmware.h>
++#include <linux/module.h>
+ #include <drm/drm_drv.h>
+ 
+ #include "amdgpu.h"
+@@ -557,6 +558,33 @@
+ 		UVD, 0, mmUVD_GFX10_ADDR_CONFIG), adev->gfx.config.gb_addr_config, 0, indirect);
+ }
+ 
++#ifdef CONFIG_X86_PS5
++static bool ps5_vcn_cg_trace;
++module_param_named(ps5_vcn_cg_trace, ps5_vcn_cg_trace, bool, 0444);
++MODULE_PARM_DESC(ps5_vcn_cg_trace, "Oberon: read back VCN clock gating control at existing lifecycle writes");
++#endif
++
++/* Do not wake an idle engine or read registers outside its existing lifecycle. */
++static void vcn_v2_0_oberon_cg_readback(struct amdgpu_device *adev,
++				      const char *phase, u32 written)
++{
++#ifdef CONFIG_X86_PS5
++	u32 actual;
++
++	if (!ps5_vcn_cg_trace || !amdgpu_is_oberon_research_device(adev) ||
++	    adev->no_hw_access ||
++	    amdgpu_ip_version(adev, UVD_HWIP, 0) != IP_VERSION(2, 0, 3))
++		return;
++
++	actual = RREG32_SOC15(VCN, 0, mmUVD_CGC_CTRL);
++	dev_info(adev->dev,
++		 "ps5-vcn-cg: phase=%s capability=%u written=%08x readback=%08x dyn_written=%u dyn_readback=%u\n",
++		 phase, !!(adev->cg_flags & AMD_CG_SUPPORT_VCN_MGCG),
++		 written, actual, !!(written & UVD_CGC_CTRL__DYN_CLOCK_MODE_MASK),
++		 !!(actual & UVD_CGC_CTRL__DYN_CLOCK_MODE_MASK));
++#endif
++}
++
+ /**
+  * vcn_v2_0_disable_clock_gating - disable VCN clock gating
+  *
+@@ -581,6 +609,7 @@
+ 	data |= 1 << UVD_CGC_CTRL__CLK_GATE_DLY_TIMER__SHIFT;
+ 	data |= 4 << UVD_CGC_CTRL__CLK_OFF_DELAY__SHIFT;
+ 	WREG32_SOC15(VCN, 0, mmUVD_CGC_CTRL, data);
++	vcn_v2_0_oberon_cg_readback(adev, "ungate", data);
+ 
+ 	data = RREG32_SOC15(VCN, 0, mmUVD_CGC_GATE);
+ 	data &= ~(UVD_CGC_GATE__SYS_MASK
+@@ -743,6 +772,7 @@
+ 	data |= 1 << UVD_CGC_CTRL__CLK_GATE_DLY_TIMER__SHIFT;
+ 	data |= 4 << UVD_CGC_CTRL__CLK_OFF_DELAY__SHIFT;
+ 	WREG32_SOC15(VCN, 0, mmUVD_CGC_CTRL, data);
++	vcn_v2_0_oberon_cg_readback(adev, "gate", data);
+ 
+ 	data = RREG32_SOC15(VCN, 0, mmUVD_CGC_CTRL);
+ 	data |= (UVD_CGC_CTRL__UDEC_RE_MODE_MASK
+@@ -1896,10 +1926,10 @@
+ 	if (amdgpu_sriov_vf(adev))
+ 		return 0;
+ 
+-	WREG32(adev->vcn.inst[ring->me].external.scratch9, 0xCAFEDEAD);
+ 	r = amdgpu_ring_alloc(ring, 4);
+ 	if (r)
+ 		return r;
++	WREG32(adev->vcn.inst[ring->me].external.scratch9, 0xCAFEDEAD);
+ 	amdgpu_ring_write(ring, PACKET0(adev->vcn.inst[ring->me].internal.cmd, 0));
+ 	amdgpu_ring_write(ring, VCN_DEC_KMD_CMD | (VCN_DEC_CMD_PACKET_START << 1));
+ 	amdgpu_ring_write(ring, PACKET0(adev->vcn.inst[ring->me].internal.scratch9, 0));
+@@ -1948,6 +1978,17 @@
+ 	if (!ret)
+ 		vinst->cur_state = state;
+ 
++#ifdef CONFIG_X86_PS5
++	if (ps5_vcn_cg_trace && amdgpu_is_oberon_research_device(adev) &&
++	    !adev->no_hw_access &&
++	    amdgpu_ip_version(adev, UVD_HWIP, 0) == IP_VERSION(2, 0, 3))
++		dev_info(adev->dev,
++			 "ps5-vcn-pg: request=%s ret=%d software_state=%s static_pg=%u dpg=%u\n",
++			 state == AMD_PG_STATE_GATE ? "stop" : "start", ret,
++			 vinst->cur_state == AMD_PG_STATE_GATE ? "stopped" : "started",
++			 !!(adev->pg_flags & AMD_PG_SUPPORT_VCN),
++			 !!(adev->pg_flags & AMD_PG_SUPPORT_VCN_DPG));
++#endif
+ 	return ret;
+ }
+ 
+@@ -2199,6 +2240,7 @@
+ 	.insert_end = vcn_v2_0_dec_ring_insert_end,
+ 	.pad_ib = amdgpu_ring_generic_pad_ib,
+ 	.begin_use = amdgpu_vcn_ring_begin_use,
++	.begin_use_checked = amdgpu_vcn_ring_begin_use_checked,
+ 	.end_use = amdgpu_vcn_ring_end_use,
+ 	.emit_wreg = vcn_v2_0_dec_ring_emit_wreg,
+ 	.emit_reg_wait = vcn_v2_0_dec_ring_emit_reg_wait,
+@@ -2230,6 +2272,7 @@
+ 	.insert_end = vcn_v2_0_enc_ring_insert_end,
+ 	.pad_ib = amdgpu_ring_generic_pad_ib,
+ 	.begin_use = amdgpu_vcn_ring_begin_use,
++	.begin_use_checked = amdgpu_vcn_ring_begin_use_checked,
+ 	.end_use = amdgpu_vcn_ring_end_use,
+ 	.emit_wreg = vcn_v2_0_enc_ring_emit_wreg,
+ 	.emit_reg_wait = vcn_v2_0_enc_ring_emit_reg_wait,

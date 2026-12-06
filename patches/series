@@ -27,3 +27,16 @@ ps5-flava3-hdcp.patch          # hdmi.flava3_hdcp: FLAVA3 HDCP off before each o
 ps5-flava3-hdcp-log.patch      # the event 0x04 recovery logs the result of each step (#97)
 ps5-hdmi-bt2020-rgb.patch      # hdmi.bt2020_rgb: BT.2020 RGB listed for a display with HDR10 and BT.2020 YCC only, so Game Mode offers HDR (#110)
 ps5-rtc-layout-log.patch       # the clock driver logs the header of a registry layout it doesn't know (#111)
+
+# Oberon development changes, applied after the live PS5 series.
+ps5-oberon-mp1-transport.patch  # checked MP1 transport, ownership, policy and trace interface
+ps5-oberon-pm-backend.patch  # Oberon PM backend and cached telemetry
+ps5-oberon-cpu-clock.patch  # per-core CPU clock management and mapping qualification
+ps5-oberon-gpu-clock-hwmon.patch  # GPU clock policy and hwmon telemetry
+ps5-oberon-gpu-lifecycle.patch  # GPU recovery and fence/ring/VM lifecycle
+ps5-oberon-gfx-activity.patch  # GFX activity accounting and accessibility guards
+ps5-oberon-sdma.patch  # SDMA lifecycle, reset and clock gating
+ps5-oberon-hdp-nbio.patch  # HDP clock gating, diagnostics and NBIO reporting
+ps5-oberon-vcn.patch  # VCN clock gating, idle and wake admission
+ps5-oberon-display-lifecycle.patch  # display lifecycle integration
+ps5-oberon-iommu-observation.patch  # read-only AMD IOMMU requester and domain preference reporting

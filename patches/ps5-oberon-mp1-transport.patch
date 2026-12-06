@@ -1,0 +1,1445 @@
+diff --git a/drivers/ps5/mp1.c b/drivers/ps5/mp1.c
+index e225c6523a99..dcd5d90d7afd 100644
+--- a/drivers/ps5/mp1.c
++++ b/drivers/ps5/mp1.c
+@@ -3,14 +3,27 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/module.h>
++#include <linux/init.h>
++#include <linux/pci.h>
++#include <linux/bitfield.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mutex.h>
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/interrupt.h>
++#include <linux/preempt.h>
++#include <linux/atomic.h>
++#include <linux/ratelimit.h>
+ #include <linux/smp.h>
++#include <linux/sched.h>
+ #include <linux/uaccess.h>
+ #include <linux/ps5.h>
+ #include <asm/amd/node.h>
+ 
++#define CREATE_TRACE_POINTS
++#include <trace/events/ps5_mp1.h>
++
+ #define MP1_IOC_MAGIC		'M'
+ 
+ #define MP1_BOOST_ENTER		_IO(MP1_IOC_MAGIC, 1)
+@@ -32,12 +45,6 @@
+ #define MP1_QUERY_VDDCR_SOC_CLOCK	_IOWR(MP1_IOC_MAGIC, 8, struct mp1_query)
+ /* Read gfx clock and temperature from hwmon. */
+ 
+-#define CPU_MHZ_MIN		3200
+-#define CPU_MHZ_MAX		3500
+-
+-#define GPU_MHZ_MIN		2000
+-#define GPU_MHZ_MAX		2230
+-
+ #define MSR_ACCESS_DIS		BIT_ULL(62)
+ 
+ #define MSR_DPM_CFG		0xC0011074
+@@ -57,9 +64,13 @@
+ #define MP1_C2PMSG_98		0x3b10a88
+ 
+ #define PPSMC_MSG_GetSmuVersion				0x02
++#define PPSMC_MSG_SetCorePstate			0x0B
+ #define PPSMC_MSG_QueryCorePstate			0x0C
+ #define PPSMC_MSG_RequestGfxclk				0x0E
+ #define PPSMC_MSG_QueryGfxclk				0x0F
++#define OBERON_MSG_QueryDfPstate			0x13
++#define OBERON_TEST_MSG_QueryCpuRail		0x36
++#define OBERON_TEST_MSG_QueryGpuRail		0x37
+ #define PPSMC_MSG_QueryVddcrSocClock			0x11
+ #define PPSMC_MSG_ConfigureS3PwrOffRegisterAddressHigh	0x16
+ #define PPSMC_MSG_ConfigureS3PwrOffRegisterAddressLow	0x17
+@@ -455,7 +466,62 @@
+ }
+ 
+ /* init, amdgpu, gpufreq, sleep and ioctls all send: one at a time. */
++/* Research-only observation. No new firmware messages are sent by tracing. */
++static bool research_trace;
++module_param(research_trace, bool, 0600);
++MODULE_PARM_DESC(research_trace, "Log existing MP1 mailbox replies (research only)");
++
++static void mp1_research_reply(const char *queue, u8 msgid,
++                               const struct mp1_msg *msg, u32 status, u32 value)
++{
++	trace_ps5_mp1_reply(queue, msgid, msg->arg, msg->extra,
++			   msg->extra_arg, status, value);
++	if (READ_ONCE(research_trace))
++		pr_info("ps5-mp1-research: queue=%s id=0x%02x arg=0x%08x extra=%u extra_arg=0x%08x status=0x%08x reply=0x%08x\n",
++			queue, msgid, msg->arg, msg->extra, msg->extra_arg,
++			status, value);
++}
++
+ static DEFINE_MUTEX(mp1_mbox_mutex);
++
++/* R31: opt-in common normal-context ownership. No atomic sleep transport. */
++static bool research_strict_owner;
++module_param(research_strict_owner, bool, 0444);
++MODULE_PARM_DESC(research_strict_owner,
++		 "Require checked MP1 ownership in normal context; block sleep commands (research)");
++static atomic64_t strict_context_denied = ATOMIC64_INIT(0);
++static atomic64_t strict_sleep_denied = ATOMIC64_INIT(0);
++static atomic64_t strict_aux_denied = ATOMIC64_INIT(0);
++
++static bool mp1_normal_context(void)
++{
++	return !irqs_disabled() && !in_interrupt() && !in_atomic();
++}
++
++static int mp1_strict_context_check(void)
++{
++	if (!mp1_normal_context()) {
++		atomic64_inc(&strict_context_denied);
++		return -EWOULDBLOCK;
++	}
++	return 0;
++}
++
++static int research_owner_status_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE,
++		"strict=%u normal_only=%u late_suspend=%s context_denied=%lld sleep_denied=%lld aux_denied=%lld\n",
++		(unsigned int)READ_ONCE(research_strict_owner),
++		(unsigned int)READ_ONCE(research_strict_owner),
++		READ_ONCE(research_strict_owner) ? "blocked" : "legacy",
++		(long long)atomic64_read(&strict_context_denied),
++		(long long)atomic64_read(&strict_sleep_denied),
++		(long long)atomic64_read(&strict_aux_denied));
++}
++static const struct kernel_param_ops research_owner_status_ops = {
++	.get = research_owner_status_get,
++};
++module_param_cb(research_owner_status, &research_owner_status_ops, NULL, 0400);
+ #define MP1_LOCK_POLLS	200000	/* 2 s at 10 us */
+ 
+ /*
+@@ -499,15 +565,451 @@
+         return 0;
+ }
+ 
+-static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
++/* Optional serialization of the existing Universal Mode arguments. */
++static bool research_serialize_universal;
++module_param(research_serialize_universal, bool, 0444);
++MODULE_PARM_DESC(research_serialize_universal,
++		 "Serialize Universal Mode auxiliary writes with main mailbox (research)");
++
++/* Boot-only research policy. Does not assert the firmware's internal mode. */
++static bool research_inhibit_universal;
++module_param(research_inhibit_universal, bool, 0444);
++MODULE_PARM_DESC(research_inhibit_universal,
++                 "Block Universal Mode entry requests for this boot (PS5 research)");
++
++bool ps5_mp1_universal_inhibited(void)
+ {
+-	struct mutex *lock __free(mp1_mbox_unlock) = mp1_mbox_lock();
++	return READ_ONCE(research_inhibit_universal);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_universal_inhibited);
++
++/* Opt-in process-context transport. The legacy S3 route is unchanged. */
++static bool research_checked_transport;
++module_param(research_checked_transport, bool, 0444);
++MODULE_PARM_DESC(research_checked_transport,
++		 "Use checked MP1 exchanges in process context (requires serialized Universal Mode)");
++
++struct mp1_checked_queue {
++	u32 status, arg, command;
++	const char *name;
++	u64 completed;
++	int fault;
++	const char *stage;
++};
++
++static struct mp1_checked_queue checked_main = {
++	.status = MP1_C2PMSG_90, .arg = MP1_C2PMSG_82,
++	.command = MP1_C2PMSG_66, .name = "main",
++};
++static struct mp1_checked_queue checked_test = {
++	.status = MP1_C2PMSG_96, .arg = MP1_C2PMSG_98,
++	.command = MP1_C2PMSG_72, .name = "test",
++};
++
++/* R32: process-context ownership handoff. All state and queue accesses
++ * remain under mp1_mbox_mutex. Exclusive ownership is private to the
++ * boot probe; no sleep entry, IRQ-off access or runtime user control.
++ */
++static bool research_owner_lifecycle;
++module_param(research_owner_lifecycle, bool, 0444);
++MODULE_PARM_DESC(research_owner_lifecycle,
++                 "Test MP1 exclusive ownership at boot (normal context only)");
++enum mp1_owner_phase { MP1_OWNER_NORMAL, MP1_OWNER_EXCLUSIVE, MP1_OWNER_FAILED };
++static enum mp1_owner_phase owner_phase;
++static struct task_struct *owner_task;
++static u64 owner_denied, owner_acquires, owner_releases, owner_queries;
++static int owner_probe_result = -EAGAIN;
++
++static int mp1_owner_admit(void)
++{
++	lockdep_assert_held(&mp1_mbox_mutex);
++	if (owner_phase != MP1_OWNER_NORMAL) {
++		owner_denied++;
++		return owner_phase == MP1_OWNER_FAILED ? -EIO : -EBUSY;
++	}
++	return 0;
++}
++
++static int research_lifecycle_status_get(char *buf, const struct kernel_param *kp)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	return scnprintf(buf, PAGE_SIZE,
++		"enabled=%u phase=%s acquires=%llu releases=%llu denied=%llu queries=%llu probe_ret=%d late_suspend=blocked\n",
++		(unsigned int)READ_ONCE(research_owner_lifecycle),
++		owner_phase == MP1_OWNER_NORMAL ? "normal" :
++		owner_phase == MP1_OWNER_EXCLUSIVE ? "exclusive" : "failed",
++		(unsigned long long)owner_acquires, (unsigned long long)owner_releases,
++		(unsigned long long)owner_denied, (unsigned long long)owner_queries,
++		owner_probe_result);
++}
++static const struct kernel_param_ops research_lifecycle_status_ops = {
++	.get = research_lifecycle_status_get,
++};
++module_param_cb(research_lifecycle_status, &research_lifecycle_status_ops, NULL, 0400);
++
++static bool mp1_checked_enabled(void)
++{
++	if (READ_ONCE(research_strict_owner))
++		return mp1_normal_context();
++	return READ_ONCE(research_checked_transport) &&
++	       READ_ONCE(research_serialize_universal) &&
++	       !irqs_disabled() && !in_interrupt();
++}
++
++/* Do not retry or send a second command on an ambiguous mailbox state. */
++static int mp1_checked_wait(u32 reg, u32 *status)
++{
++	int i, ret;
++
++	for (i = 0; i < 200000; i++) {
++		ret = amd_smn_read(0, reg, status);
++		if (ret)
++			return ret < 0 ? ret : -EIO;
++		if (*status)
++			return 0;
++		udelay(10);
++	}
++	return -ETIMEDOUT;
++}
++
++static int mp1_checked_exchange_owned(struct mp1_checked_queue *q,
++				struct mp1_msg *msg, u8 msgid, const u32 *params)
++{
++	u32 status, value;
++	int ret;
++	const char *stage;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	if (q->fault)
++		return q->fault;
++	stage = "ready";
++	ret = mp1_checked_wait(q->status, &status);
++	if (ret)
++		goto fault;
++	if (params) {
++		int i;
++
++		stage = "auxiliary";
++		for (i = 0; i < 4; i++) {
++			ret = amd_smn_write(0, MP1_C2PMSG_56 + i * 4, params[i + 1]);
++			if (ret)
++				goto fault;
++		}
++	}
++	stage = "clear";
++	ret = amd_smn_write(0, q->status, 0);
++	if (ret)
++		goto fault;
++	stage = "argument";
++	ret = amd_smn_write(0, q->arg, msg->arg);
++	if (ret)
++		goto fault;
++	if (q == &checked_main && msg->extra == 1) {
++		stage = "extra";
++		ret = amd_smn_write(0, MP1_C2PMSG_81, msg->extra_arg);
++		if (ret)
++			goto fault;
++	}
++	stage = "command";
++	ret = amd_smn_write(0, q->command, msgid);
++	if (ret)
++		goto fault;
++	stage = "completion";
++	ret = mp1_checked_wait(q->status, &status);
++	if (ret)
++		goto fault;
++	stage = "reply";
++	ret = amd_smn_read(0, q->arg, &value);
++	if (ret)
++		goto fault;
++	q->completed++;
++	mp1_research_reply(q->name, msgid, msg, status, value);
++	/* Preserve the existing test-queue exception and rejection semantics. */
++	if (status != 1 && !(q == &checked_test && msgid == 0x75 && status == 0xf8)) {
++		pr_err_ratelimited("MP1 checked: %s id=0x%02x rejected status=0x%08x\n",
++				   q->name, msgid, status);
++		return -EINVAL;
++	}
++	msg->resp = status;
++	msg->resp_val = value;
++	return 0;
++fault:
++	/* Never confuse a transport errno with firmware rejection (-EINVAL). */
++	q->fault = ret == -ETIMEDOUT ? -ETIMEDOUT : -EIO;
++	q->stage = stage;
++	pr_err("MP1 checked: %s id=0x%02x stage=%s raw_error=%d error=%d; checked queue latched until reboot\n",
++	       q->name, msgid, stage, ret, q->fault);
++	return q->fault;
++}
++
++/* Verify idle status without writing either queue. Nonzero firmware status
++ * means a terminal response, not necessarily command acceptance. A failed
++ * or ambiguous transport is latched, never cleared by ownership transfer.
++ */
++static int mp1_owner_ready(struct mp1_checked_queue *q)
++{
++	u32 status;
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	if (q->fault)
++		return q->fault;
++	ret = mp1_checked_wait(q->status, &status);
++	if (ret) {
++		q->fault = ret == -ETIMEDOUT ? -ETIMEDOUT : -EIO;
++		q->stage = "owner-ready";
++		return q->fault;
++	}
++	return 0;
++}
++
++/* Taking this mutex drains the preceding transaction/batch. Admission closes
++ * at this locked boundary, not before it. No claim of a timed mutex drain.
++ */
++static int mp1_owner_acquire(void)
++{
++	int ret;
++
++	if (!READ_ONCE(research_strict_owner) ||
++	    !READ_ONCE(research_owner_lifecycle) || !mp1_normal_context())
++		return -EOPNOTSUPP;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (owner_phase != MP1_OWNER_NORMAL)
++		return -EBUSY;
++	ret = mp1_owner_ready(&checked_main);
++	if (!ret)
++		ret = mp1_owner_ready(&checked_test);
++	if (ret) {
++		owner_phase = MP1_OWNER_FAILED;
++		return ret;
++	}
++	owner_task = current;
++	owner_phase = MP1_OWNER_EXCLUSIVE;
++	owner_acquires++;
++	return 0;
++}
++
++/* Only the acquiring task may issue this fixed, previously verified query.
++ * No arbitrary command API, no sleep-changing operations, no atomic path.
++ */
++static int mp1_owner_query_gfx(u32 *mhz)
++{
++	struct mp1_msg msg = {};
++	int ret;
++
++	if (!mp1_normal_context())
++		return -EWOULDBLOCK;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (owner_phase != MP1_OWNER_EXCLUSIVE || owner_task != current)
++		return -EPERM;
++	ret = mp1_checked_exchange_owned(&checked_main, &msg,
++					 PPSMC_MSG_QueryGfxclk, NULL);
++	if (!ret) {
++		*mhz = msg.resp_val;
++		owner_queries++;
++	}
++	return ret;
++}
++
++static int mp1_owner_release(void)
++{
++	int ret;
++
++	if (!mp1_normal_context())
++		return -EWOULDBLOCK;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (owner_phase != MP1_OWNER_EXCLUSIVE || owner_task != current)
++		return -EPERM;
++	ret = mp1_owner_ready(&checked_main);
++	if (!ret)
++		ret = mp1_owner_ready(&checked_test);
++	owner_task = NULL;
++	if (ret) {
++		owner_phase = MP1_OWNER_FAILED;
++		return ret;
++	}
++	owner_phase = MP1_OWNER_NORMAL;
++	owner_releases++;
++	return 0;
++}
++
++static int research_transport_status_get(char *buf, const struct kernel_param *kp)
++{
++	guard(mutex)(&mp1_mbox_mutex);
++	return scnprintf(buf, PAGE_SIZE,
++		"enabled=%u main_completed=%llu main_fault=%d main_stage=%s test_completed=%llu test_fault=%d test_stage=%s\n",
++		(unsigned int)mp1_checked_enabled(),
++		(unsigned long long)checked_main.completed, checked_main.fault,
++		checked_main.stage ?: "none",
++		(unsigned long long)checked_test.completed, checked_test.fault,
++		checked_test.stage ?: "none");
++}
++static const struct kernel_param_ops research_transport_status_ops = {
++	.get = research_transport_status_get,
++};
++module_param_cb(research_transport_status, &research_transport_status_ops, NULL, 0400);
++
++/* R23 policy accounting: checked main-mailbox attempts, not live SMU state. */
++struct mp1_policy_record {
++	u64 attempts, accepted;
++	u64 last_ns;
++	u32 arg, words[5];
++	int ret;
++	bool has_words;
++};
++
++static struct mp1_policy_record policy_records[4];
++static const char * const policy_names[] = {
++	"cpu_pstate", "gfx_request", "universal_entry", "universal_exit",
++};
++static struct {
++	unsigned int table, l3_ok, gfx_ok, gfx_total, param_ok, param_total;
++	bool recorded;
++} bapm_status;
++
++/* Caller owns mp1_mbox_mutex. A latched transport failure is an attempt,
++ * not a completed firmware response. Do not derive active mode from history.
++ */
++static void mp1_policy_note(u8 id, u32 arg, const u32 *params, int ret)
++{
++	struct mp1_policy_record *r;
++	int i, slot;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	switch (id) {
++	case PPSMC_MSG_SetCorePstate: slot = 0; break;
++	case PPSMC_MSG_RequestGfxclk: slot = 1; break;
++	case PPSMC_MSG_UniversalModeEntry: slot = 2; break;
++	case PPSMC_MSG_UniversalModeExit: slot = 3; break;
++	default: return;
++	}
++	r = &policy_records[slot];
++	r->attempts++;
++	if (!ret)
++		r->accepted++;
++	r->last_ns = ktime_get_ns();
++	r->arg = arg;
++	r->ret = ret;
++	r->has_words = slot == 2 && params;
++	for (i = 0; i < 5; i++)
++		r->words[i] = r->has_words ? params[i] : 0;
++}
++
++static int research_policy_status_get(char *buf, const struct kernel_param *kp)
++{
++	int i, n;
++
++	guard(mutex)(&mp1_mbox_mutex);
++	n = scnprintf(buf, PAGE_SIZE,
++		"enabled=%u accounting=checked_main_only semantics=request_history_not_active_state\n"
++		"bapm_recorded=%u table=%u l3_ok=%u/80 gfx_ok=%u/%u param_ok=%u/%u\n",
++		(unsigned int)mp1_checked_enabled(), (unsigned int)bapm_status.recorded,
++		bapm_status.table, bapm_status.l3_ok, bapm_status.gfx_ok,
++		bapm_status.gfx_total, bapm_status.param_ok, bapm_status.param_total);
++	for (i = 0; i < ARRAY_SIZE(policy_records); i++) {
++		const struct mp1_policy_record *r = &policy_records[i];
++
++		n += scnprintf(buf + n, PAGE_SIZE - n,
++			"%s attempts=%llu accepted=%llu last_ret=%d last_arg=0x%08x last_ns=%llu has_words=%u words=0x%08x,0x%08x,0x%08x,0x%08x,0x%08x\n",
++			policy_names[i], (unsigned long long)r->attempts,
++			(unsigned long long)r->accepted, r->ret, r->arg,
++			(unsigned long long)r->last_ns, (unsigned int)r->has_words,
++			r->words[0], r->words[1], r->words[2], r->words[3], r->words[4]);
++	}
++	return n;
++}
++static const struct kernel_param_ops research_policy_status_ops = {
++	.get = research_policy_status_get,
++};
++module_param_cb(research_policy_status, &research_policy_status_ops, NULL, 0400);
++
++/* Common checked admission and accounting for ordinary callers, including
++ * already-locked per-core batches. Exclusive queries intentionally use the
++ * lower-level exchange with their separate task-ownership check.
++ */
++static int mp1_checked_exchange(struct mp1_checked_queue *q,
++				struct mp1_msg *msg, u8 msgid, const u32 *params)
++{
++	u32 arg = msg->arg;
++	int ret;
++
++	lockdep_assert_held(&mp1_mbox_mutex);
++	ret = mp1_owner_admit();
++	if (ret)
++		return ret;
++	ret = mp1_checked_exchange_owned(q, msg, msgid, params);
++	if (q == &checked_main)
++		mp1_policy_note(msgid, arg, params, ret);
++	return ret;
++}
++
++/* A single entry for ordinary main and test requests in strict mode.
++ * The context and message gates must run before mutex acquisition and SMN IO.
++ * Existing per-core batches already own the same mutex and use checked exchange.
++ * No fallback to the legacy transport on rejection or a latched fault.
++ */
++static int mp1_strict_exchange(struct mp1_checked_queue *q,
++			       struct mp1_msg *msg, u8 msgid,
++			       const u32 *params)
++{
++	int ret;
++
++	ret = mp1_strict_context_check();
++	if (ret)
++		return ret;
++	if (q == &checked_main) {
++		if (msgid == PPSMC_MSG_SleepEntry ||
++		    msgid == PPSMC_MSG_ConfigureS3PwrOffRegisterAddressHigh ||
++		    msgid == PPSMC_MSG_ConfigureS3PwrOffRegisterAddressLow) {
++			atomic64_inc(&strict_sleep_denied);
++			return -EOPNOTSUPP;
++		}
++		if (msgid == PPSMC_MSG_UniversalModeEntry) {
++			if (ps5_mp1_universal_inhibited())
++				return -EOPNOTSUPP;
++			if (!params) {
++				atomic64_inc(&strict_aux_denied);
++				return -EINVAL;
++			}
++		}
++	}
++	guard(mutex)(&mp1_mbox_mutex);
++	return mp1_checked_exchange(q, msg, msgid, params);
++}
++
++static int mp1fw_sendmsg_params(struct mp1_msg *msg, u8 msgid,
++			       const u32 *params)
++{
++	struct mutex *lock __free(mp1_mbox_unlock) = NULL;
++
++	if (READ_ONCE(research_strict_owner))
++		return mp1_strict_exchange(&checked_main, msg, msgid, params);
++	lock = mp1_mbox_lock();
++
++	/* Also cover raw callers of the main transport, not just CPUfreq/ioctl. */
++	if (msgid == PPSMC_MSG_UniversalModeEntry && ps5_mp1_universal_inhibited())
++		return -EOPNOTSUPP;
++
++	if (mp1_checked_enabled() && lock &&
++	    msgid != PPSMC_MSG_SleepEntry &&
++	    msgid != PPSMC_MSG_ConfigureS3PwrOffRegisterAddressHigh &&
++	    msgid != PPSMC_MSG_ConfigureS3PwrOffRegisterAddressLow)
++		return mp1_checked_exchange(&checked_main, msg, msgid, params);
+ 
+ 	if (mp1fw_waitmsg(MP1_C2PMSG_90, msgid)) {
+ 		pr_err("[MP1ERROR] : %s: Error : busy msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
+ 		return -EBUSY;
+ 	}
+ 
++	/* Never stage the new auxiliary writes without transaction ownership. */
++	if (params) {
++		if (!lock)
++			return -EBUSY;
++		pcirc_smn_write(MP1_C2PMSG_56, params[1]);
++		pcirc_smn_write(MP1_C2PMSG_57, params[2]);
++		pcirc_smn_write(MP1_C2PMSG_58, params[3]);
++		pcirc_smn_write(MP1_C2PMSG_59, params[4]);
++	}
+ 	pcirc_smn_write(MP1_C2PMSG_90, 0);
+ 	pcirc_smn_write(MP1_C2PMSG_82, msg->arg);
+ 	if (msg->extra == 1)
+@@ -521,6 +1023,7 @@
+ 
+ 	u32 resp = pcirc_smn_read(MP1_C2PMSG_90);
+ 	u32 resp_val = pcirc_smn_read(MP1_C2PMSG_82);
++	mp1_research_reply("main", msgid, msg, resp, resp_val);
+ 	if (resp != 1) {
+ 		pr_err("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+ 		return -EINVAL;
+@@ -532,9 +1035,19 @@
+ 	return 0;
+ }
+ 
++static int mp1fw_sendmsg(struct mp1_msg *msg, u8 msgid)
++{
++	return mp1fw_sendmsg_params(msg, msgid, NULL);
++}
++
+ static int mp1fw_test_sendmsg(struct mp1_msg *msg, uint8_t msgid)
+ {
++	if (READ_ONCE(research_strict_owner))
++		return mp1_strict_exchange(&checked_test, msg, msgid, NULL);
+ 	guard(mutex)(&mp1_mbox_mutex);
++
++	if (mp1_checked_enabled())
++		return mp1_checked_exchange(&checked_test, msg, msgid, NULL);
+ 
+ 	if (mp1fw_waitmsg(MP1_C2PMSG_96, msgid)) {
+ 		printk("[MP1ERROR] : %s: Error : busy msgid=0x%X, arg=0x%08X\n", __func__, msgid, msg->arg);
+@@ -549,6 +1062,7 @@
+ 	}
+ 	u32 resp = pcirc_smn_read(MP1_C2PMSG_96);
+ 	u32 resp_val = pcirc_smn_read(MP1_C2PMSG_98);
++	mp1_research_reply("test", msgid, msg, resp, resp_val);
+ 	if ((msgid != 0x75 && resp != 1) || (msgid == 0x75 && resp != 1 && resp != 0xf8)) {
+ 		printk("[MP1ERROR] : %s: invalid response msgid=0x%X, resp=0x%08X\n", __func__, msgid, resp);
+ 		return -EINVAL;
+@@ -592,6 +1106,12 @@
+ 
+ void mp1_set_pm1_addr(u64 addr)
+ {
++	/* Legacy void API cannot propagate an error; no partial staging. */
++	if (READ_ONCE(research_strict_owner)) {
++		atomic64_inc(&strict_sleep_denied);
++		pr_warn_ratelimited("MP1 strict owner: sleep address setup blocked\n");
++		return;
++	}
+ 	mp1_configure_s3_pwr_off_reg_addr_high(addr);
+ 	mp1_configure_s3_pwr_off_reg_addr_low(addr);
+ }
+@@ -610,13 +1130,36 @@
+ 	struct mp1_msg msg = {};
+ 	int ret;
+ 
+-	pcirc_smn_write(MP1_C2PMSG_56, params[1]);
+-	pcirc_smn_write(MP1_C2PMSG_57, params[2]);
+-	pcirc_smn_write(MP1_C2PMSG_58, params[3]);
+-	pcirc_smn_write(MP1_C2PMSG_59, params[4]);
++	bool serialize = READ_ONCE(research_strict_owner) ||
++			 READ_ONCE(research_serialize_universal);
++
++	if (READ_ONCE(research_strict_owner)) {
++		ret = mp1_strict_context_check();
++		if (ret)
++			return ret;
++	}
++
++	/* Reject before staging auxiliary words, including the legacy path. */
++	if (ps5_mp1_universal_inhibited())
++		return -EOPNOTSUPP;
+ 
+ 	msg.arg = params[0];
+-	ret = mp1fw_sendmsg(&msg, PPSMC_MSG_UniversalModeEntry);
++	if (serialize) {
++		/* This experiment is for ordinary process-context policy calls. */
++		if (irqs_disabled() || in_interrupt())
++			return -EWOULDBLOCK;
++		ret = mp1fw_sendmsg_params(&msg, PPSMC_MSG_UniversalModeEntry,
++					  params);
++	} else {
++		pcirc_smn_write(MP1_C2PMSG_56, params[1]);
++		pcirc_smn_write(MP1_C2PMSG_57, params[2]);
++		pcirc_smn_write(MP1_C2PMSG_58, params[3]);
++		pcirc_smn_write(MP1_C2PMSG_59, params[4]);
++		ret = mp1fw_sendmsg(&msg, PPSMC_MSG_UniversalModeEntry);
++	}
++	trace_ps5_mp1_universal(params[0], params[1], params[2], params[3],
++				params[4], serialize, ret);
++	/* Transaction lock has been released before taking the governor lock. */
+ 	ps5_gpufreq_resync();
+ 	return ret;
+ }
+@@ -624,7 +1167,14 @@
+ static int mp1_universal_mode_exit(void)
+ {
+ 	struct mp1_msg msg = {};
+-	int ret = mp1fw_sendmsg(&msg, PPSMC_MSG_UniversalModeExit);
++	int ret;
++
++	if (READ_ONCE(research_strict_owner)) {
++		ret = mp1_strict_context_check();
++		if (ret)
++			return ret;
++	}
++	ret = mp1fw_sendmsg(&msg, PPSMC_MSG_UniversalModeExit);
+ 
+ 	ps5_gpufreq_resync();
+ 	return ret;
+@@ -712,20 +1262,51 @@
+ 
+ static void mp1_set_bapm_param_set_all(const struct bapm_param_set *set)
+ {
++	unsigned int l3_failed = 0, gfx_failed = 0, param_failed = 0;
++	unsigned int gfx_total = 0, param_total = 0;
++	int table = set == &bapm_param_set_1 ? 1 :
++		    set == &bapm_param_set_2 ? 2 : 3;
+ 	int i;
+ 
+ 	on_each_cpu(update_bapm_weights_smp, (void *)set, 1);
+ 
+-	for (i = 0; i < 80; i++)
+-		mp1_bapm_set_l3_cacw(i, set->l3_cacw[i]);
++	for (i = 0; i < 80; i++) {
++		if (mp1_bapm_set_l3_cacw(i, set->l3_cacw[i]))
++			l3_failed++;
++	}
+ 
+-	for (i = 0; i < set->gfx_cacw_len && i < ARRAY_SIZE(set->gfx_cacw); i++)
+-		mp1_bapm_set_gfx_cacw(i, set->gfx_cacw[i]);
++	for (i = 0; i < set->gfx_cacw_len && i < ARRAY_SIZE(set->gfx_cacw); i++) {
++		gfx_total++;
++		if (mp1_bapm_set_gfx_cacw(i, set->gfx_cacw[i]))
++			gfx_failed++;
++	}
+ 
+ 	for (i = 0; i < 176; i++) {
+-		if (set->bapm_param[i][0])
+-			mp1_bapm_write_param(i, set->bapm_param[i][1]);
++		if (set->bapm_param[i][0]) {
++			param_total++;
++			if (mp1_bapm_write_param(i, set->bapm_param[i][1]))
++				param_failed++;
++		}
+ 	}
++
++	/* Publish the existing completed table attempt, not a firmware readback. */
++	if (mp1_checked_enabled()) {
++		guard(mutex)(&mp1_mbox_mutex);
++		bapm_status.table = table;
++		bapm_status.l3_ok = 80 - l3_failed;
++		bapm_status.gfx_ok = gfx_total - gfx_failed;
++		bapm_status.gfx_total = gfx_total;
++		bapm_status.param_ok = param_total - param_failed;
++		bapm_status.param_total = param_total;
++		bapm_status.recorded = true;
++	}
++
++	/* Report existing transactions, without retrying or changing policy. */
++	pr_info("ps5-pm: BAPM table=%d L3_ok=%u/80 GFX_ok=%u/%u param_ok=%u/%u\n",
++		table, 80 - l3_failed, gfx_total - gfx_failed, gfx_total,
++		param_total - param_failed, param_total);
++	if (l3_failed || gfx_failed || param_failed)
++		pr_warn("ps5-pm: BAPM transactions failed; configuration may be incomplete\n");
+ }
+ 
+ void mp1_viola_enable_wgps(void)
+@@ -758,39 +1339,413 @@
+ }
+ EXPORT_SYMBOL(mp1_viola_enable_wgps);
+ 
++/* Common value adapter for the existing main and test dispatchers.
++ * Preserve the raw kernel API's optional response pointer and only publish
++ * values on success. No change to the message IDs or transport selection.
++ */
++static int mp1_send_value(bool test, u8 id, u32 arg, u32 *raw)
++{
++	struct mp1_msg msg = { .arg = arg };
++	int ret;
++
++	if (test)
++		ret = mp1fw_test_sendmsg(&msg, id);
++	else
++		ret = mp1fw_sendmsg(&msg, id);
++	if (!ret && raw)
++		*raw = msg.resp_val;
++	return ret;
++}
++
+ int ps5_mp1_query_gfxclk(u32 *mhz)
+ {
+-	struct mp1_msg msg = {};
+-	int ret;
+-
+-	ret = mp1fw_sendmsg(&msg, PPSMC_MSG_QueryGfxclk);
+-	if (!ret)
+-		*mhz = msg.resp_val;
+-	return ret;
++	if (!mhz)
++		return -EINVAL;
++	return mp1_send_value(false, PPSMC_MSG_QueryGfxclk, 0, mhz);
+ }
+ EXPORT_SYMBOL(ps5_mp1_query_gfxclk);
+ 
++/* Firmware mode, not a hardware identity predicate. Front ends still
++ * restrict these operations to the original PS5 GPU.
++ */
++bool ps5_mp1_uses_viola_fw(void)
++{
++	return READ_ONCE(mp1_viola);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_uses_viola_fw);
++
++/* Explicit root-only read of an existing, already-used Oberon query. */
++static int research_gfxclk_get(char *buf, const struct kernel_param *kp)
++{
++	u32 mhz;
++	int ret = ps5_mp1_query_gfxclk(&mhz);
++
++	if (ret)
++		return ret;
++	return scnprintf(buf, PAGE_SIZE, "%u\n", mhz);
++}
++
++static const struct kernel_param_ops research_gfxclk_ops = {
++	.get = research_gfxclk_get,
++};
++module_param_cb(research_gfxclk_mhz, &research_gfxclk_ops, NULL, 0400);
++MODULE_PARM_DESC(research_gfxclk_mhz, "Read GFXCLK via existing MP1 QueryGfxclk (MHz)");
++
++
+ /* -EINVAL if the SMU rejects it. */
+ int ps5_mp1_request_gfxclk(u32 mhz)
+ {
+-	struct mp1_msg msg = { .arg = mhz };
+-
+-	return mp1fw_sendmsg(&msg, PPSMC_MSG_RequestGfxclk);
++	return mp1_send_value(false, PPSMC_MSG_RequestGfxclk, mhz, NULL);
+ }
+ EXPORT_SYMBOL(ps5_mp1_request_gfxclk);
+ 
+ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp)
+ {
+-	struct mp1_msg msg = { .arg = arg };
+-	int ret;
+-
+-	ret = mp1fw_sendmsg(&msg, msgid);
+-	if (!ret && resp)
+-		*resp = msg.resp_val;
+-	return ret;
++	return mp1_send_value(false, msgid, arg, resp);
+ }
+ EXPORT_SYMBOL_GPL(ps5_mp1_send);
+ 
++static int mp1_core_mask_exchange(u8 id, u32 arg, u32 *raw)
++{
++	struct mp1_msg msg = { .arg = arg };
++	int ret = mp1_checked_exchange(&checked_main, &msg, id, NULL);
++
++	if (!ret && raw)
++		*raw = msg.resp_val;
++	return ret;
++}
++
++/* R29: checked, ordinary masked P-state operations. No raw userspace ABI. */
++static bool percore_ready;
++
++/* This eligibility check does not establish readiness or firmware identity.
++ * Keep the locked readiness, mailbox fault and boot verification gates below.
++ */
++static bool mp1_percore_eligible(void)
++{
++	return mp1_checked_enabled() && !READ_ONCE(mp1_viola) &&
++	       ps5_mp1_universal_inhibited();
++}
++
++
++int ps5_mp1_percore_prepare(void)
++{
++	u32 version;
++	int ret;
++
++	if (!mp1_percore_eligible())
++		return -EOPNOTSUPP;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (checked_main.fault)
++		return checked_main.fault;
++	if (!policy_records[3].accepted || policy_records[3].ret ||
++	    policy_records[2].attempts)
++		return -EIO;
++	ret = mp1_core_mask_exchange(PPSMC_MSG_GetSmuVersion, 0, &version);
++	if (ret)
++		return ret;
++	if (version != 0x00335a00)
++		return -EOPNOTSUPP;
++	percore_ready = true;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_percore_prepare);
++
++int ps5_mp1_percore_set(u32 mask, u32 pstate)
++{
++	if (!mask || mask > 0xff || pstate > 7 ||
++	    (mask != 0xff && (mask & (mask - 1))))
++		return -EINVAL;
++	if (!mp1_percore_eligible())
++		return -EOPNOTSUPP;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (!percore_ready)
++		return -EACCES;
++	if (checked_main.fault)
++		return checked_main.fault;
++	return mp1_core_mask_exchange(PPSMC_MSG_SetCorePstate,
++				      mask | FIELD_PREP(GENMASK(19, 16), pstate), NULL);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_percore_set);
++
++/* Validate the eight sequential raw states during the bounded boot test. */
++int ps5_mp1_percore_verify(u32 p1_mask)
++{
++	u32 raw[8];
++	bool mismatch = false;
++	int i, ret;
++
++	if (p1_mask > 0xff || (p1_mask & (p1_mask - 1)))
++		return -EINVAL;
++	if (!mp1_percore_eligible())
++		return -EOPNOTSUPP;
++	guard(mutex)(&mp1_mbox_mutex);
++	if (!percore_ready)
++		return -EACCES;
++	if (checked_main.fault)
++		return checked_main.fault;
++	for (i = 0; i < 8; i++) {
++		ret = mp1_core_mask_exchange(PPSMC_MSG_QueryCorePstate, i, &raw[i]);
++		if (ret) {
++			pr_err("ps5-percore: verify mask=0x%02x core=%d query_ret=%d\n",
++			       p1_mask, i, ret);
++			return ret;
++		}
++		if (raw[i] != !!(p1_mask & BIT(i)))
++			mismatch = true;
++	}
++	pr_info("ps5-percore: verify mask=0x%02x raw=%x,%x,%x,%x,%x,%x,%x,%x match=%u\n",
++		p1_mask, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
++		(unsigned int)!mismatch);
++	return mismatch ? -EUCLEAN : 0;
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_percore_verify);
++
++/* Existing CPU policy: all eight cores, P0 through P7. */
++int ps5_mp1_set_cpu_pstate(u32 pstate)
++{
++	if (pstate > 7)
++		return -EINVAL;
++	return ps5_mp1_send(PPSMC_MSG_SetCorePstate,
++			    0xff | FIELD_PREP(GENMASK(19, 16), pstate), NULL);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_set_cpu_pstate);
++
++/*
++ * Research readbacks: fixed message/argument pairs only.  These are not
++ * stable telemetry ABI.  The user must explicitly opt in, and no new
++ * message is sent at boot or by the governor.
++ */
++static bool research_queries;
++module_param(research_queries, bool, 0600);
++MODULE_PARM_DESC(research_queries, "Enable experimental fixed PS5 readback queries");
++
++struct mp1_research_query {
++	u8 id;
++	u8 queue;
++	u32 arg;
++};
++
++/* The caller must establish Oberon identity and opt in before reading rails.
++ * Firmware reports a raw value; voltage units are not certified here.
++ */
++int ps5_mp1_query_oberon_rail(bool gpu, u32 *raw)
++{
++	if (READ_ONCE(mp1_viola))
++		return -EOPNOTSUPP;
++	if (!raw)
++		return -EINVAL;
++	return mp1_send_value(true, gpu ? OBERON_TEST_MSG_QueryGpuRail :
++			      OBERON_TEST_MSG_QueryCpuRail, 0, raw);
++}
++EXPORT_SYMBOL_GPL(ps5_mp1_query_oberon_rail);
++
++/* Live electrical readback is restricted to the checked test transport. */
++int ps5_mp1_query_oberon_rail_live(bool gpu, u32 *raw)
++{
++	if (!raw)
++		return -EINVAL;
++	if (!mp1_checked_enabled())
++		return -EACCES;
++	return ps5_mp1_query_oberon_rail(gpu, raw);
++}
++
++int ps5_mp1_query_oberon_core_pstate(u32 core, u32 *raw)
++{
++	if (core >= 8 || !raw)
++		return -EINVAL;
++	if (READ_ONCE(mp1_viola))
++		return -EOPNOTSUPP;
++	return ps5_mp1_send(PPSMC_MSG_QueryCorePstate, core, raw);
++}
++
++int ps5_mp1_query_oberon_df_pstate(u32 *raw)
++{
++	if (!raw)
++		return -EINVAL;
++	if (READ_ONCE(mp1_viola))
++		return -EOPNOTSUPP;
++	return ps5_mp1_send(OBERON_MSG_QueryDfPstate, 0, raw);
++}
++
++/* R13 hardware result: main queue, command 0x02, argument zero.
++ * No inference about other firmware commands or interface versions.
++ */
++int ps5_mp1_query_oberon_smu_version(u32 *raw)
++{
++	if (!raw)
++		return -EINVAL;
++	if (READ_ONCE(mp1_viola))
++		return -EOPNOTSUPP;
++	if (!mp1_checked_enabled() || !READ_ONCE(research_queries))
++		return -EACCES;
++	return ps5_mp1_send(PPSMC_MSG_GetSmuVersion, 0, raw);
++}
++
++/* R15 validated interface, SoC and WGP readbacks. R16 rejected 0x3d;
++ * retain its research ABI but do not submit the rejected command.
++ * No caller-supplied message ID or argument. Explicit checked path only.
++ */
++/* Live DF readback uses the same fixed query as the R02/R13 snapshots,
++ * but requires the checked transport and never changes the DF policy.
++ */
++int ps5_mp1_query_oberon_df_live(u32 *raw)
++{
++	if (!raw)
++		return -EINVAL;
++	if (!mp1_checked_enabled())
++		return -EACCES;
++	return ps5_mp1_query_oberon_df_pstate(raw);
++}
++
++int ps5_mp1_query_oberon_socclk(u32 *raw)
++{
++	if (!raw)
++		return -EINVAL;
++	if (READ_ONCE(mp1_viola))
++		return -EOPNOTSUPP;
++	if (!mp1_checked_enabled())
++		return -EACCES;
++	return ps5_mp1_send(PPSMC_MSG_QueryVddcrSocClock, 0, raw);
++}
++
++int ps5_mp1_query_oberon_candidate(enum ps5_oberon_pm_candidate candidate, u32 *raw)
++{
++	u8 id;
++
++	if (!raw)
++		return -EINVAL;
++	if (READ_ONCE(mp1_viola))
++		return -EOPNOTSUPP;
++	if (!mp1_checked_enabled() || !READ_ONCE(research_queries))
++		return -EACCES;
++	switch (candidate) {
++	case PS5_OBERON_CANDIDATE_INTERFACE:
++		id = 0x03; /* GetDriverIfVersion, R15 validated */
++		break;
++	case PS5_OBERON_CANDIDATE_SOC_CLOCK:
++		return ps5_mp1_query_oberon_socclk(raw);
++	case PS5_OBERON_CANDIDATE_ACTIVE_WGP:
++		id = PPSMC_MSG_QueryActiveWgp;
++		break;
++	case PS5_OBERON_CANDIDATE_FEATURES_ARG0:
++		/* R16: firmware 0x00335a00 rejected 0x3d/0 with 0xfe. */
++		return -EOPNOTSUPP;
++	default:
++		return -EINVAL;
++	}
++	return ps5_mp1_send(id, 0, raw);
++}
++
++bool ps5_mp1_oberon_research_enabled(void)
++{
++	return READ_ONCE(research_queries);
++}
++
++void ps5_mp1_oberon_research_disable(void)
++{
++	WRITE_ONCE(research_queries, false);
++}
++
++static int research_query_get(char *buf, const struct kernel_param *kp)
++{
++	const struct mp1_research_query *q = kp->arg;
++	struct mp1_msg msg = { .arg = q->arg };
++	int ret;
++
++	if (!READ_ONCE(research_queries))
++		return -EACCES;
++	if (mp1_viola)
++		return -EOPNOTSUPP;
++
++	if (q->queue == 0 && q->id == PPSMC_MSG_QueryCorePstate)
++		ret = ps5_mp1_query_oberon_core_pstate(q->arg, &msg.resp_val);
++	else if (q->queue == 0 && q->id == OBERON_MSG_QueryDfPstate)
++		ret = ps5_mp1_query_oberon_df_pstate(&msg.resp_val);
++	else if (q->queue == 3 && q->id == OBERON_TEST_MSG_QueryCpuRail)
++		ret = ps5_mp1_query_oberon_rail(false, &msg.resp_val);
++	else if (q->queue == 3 && q->id == OBERON_TEST_MSG_QueryGpuRail)
++		ret = ps5_mp1_query_oberon_rail(true, &msg.resp_val);
++	else if (q->queue == 0 && q->id == PPSMC_MSG_GetSmuVersion)
++		ret = ps5_oberon_pm_probe_version(&msg.resp_val);
++	else if (q->queue == 0 && q->id == 0x03)
++		ret = ps5_oberon_pm_probe_candidate(PS5_OBERON_CANDIDATE_INTERFACE, &msg.resp_val);
++	else if (q->queue == 0 && q->id == PPSMC_MSG_QueryVddcrSocClock)
++		ret = ps5_oberon_pm_probe_candidate(PS5_OBERON_CANDIDATE_SOC_CLOCK, &msg.resp_val);
++	else if (q->queue == 0 && q->id == PPSMC_MSG_QueryActiveWgp)
++		ret = ps5_oberon_pm_probe_candidate(PS5_OBERON_CANDIDATE_ACTIVE_WGP, &msg.resp_val);
++	else if (q->queue == 0 && q->id == 0x3d)
++		ret = ps5_oberon_pm_probe_candidate(PS5_OBERON_CANDIDATE_FEATURES_ARG0, &msg.resp_val);
++	else
++		return -EOPNOTSUPP;
++	if (ret) {
++		/* A failed experiment must not lead to automatic retries. */
++		WRITE_ONCE(research_queries, false);
++		return ret;
++	}
++
++	/* Keep replies raw until units and semantics have been validated. */
++	return scnprintf(buf, PAGE_SIZE, "0x%08x\n", msg.resp_val);
++}
++
++static const struct kernel_param_ops research_query_ops = {
++	.get = research_query_get,
++};
++
++#define MP1_RESEARCH_QUERY(name, msgid, qid, argument) \
++	static struct mp1_research_query research_desc_##name = { \
++		.id = msgid, .queue = qid, .arg = argument, \
++	}; \
++	module_param_cb(research_##name, &research_query_ops, \
++			&research_desc_##name, 0400)
++
++/* ps5-linux-power documents these exact queue and argument combinations. */
++MP1_RESEARCH_QUERY(df_pstate_raw, OBERON_MSG_QueryDfPstate, 0, 0);
++MP1_RESEARCH_QUERY(core0_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 0);
++MP1_RESEARCH_QUERY(core1_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 1);
++MP1_RESEARCH_QUERY(core2_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 2);
++MP1_RESEARCH_QUERY(core3_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 3);
++MP1_RESEARCH_QUERY(core4_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 4);
++MP1_RESEARCH_QUERY(core5_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 5);
++MP1_RESEARCH_QUERY(core6_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 6);
++MP1_RESEARCH_QUERY(core7_pstate_raw, PPSMC_MSG_QueryCorePstate, 0, 7);
++MP1_RESEARCH_QUERY(cpu_rail_raw, OBERON_TEST_MSG_QueryCpuRail, 3, 0);
++MP1_RESEARCH_QUERY(gpu_rail_raw, OBERON_TEST_MSG_QueryGpuRail, 3, 0);
++/* Explicit version read, cached by the Oberon PM backend (R14). */
++MP1_RESEARCH_QUERY(smu_version_raw, PPSMC_MSG_GetSmuVersion, 0, 0);
++/* R16: independent validated readbacks; one new feature candidate. */
++MP1_RESEARCH_QUERY(candidate_interface_raw, 0x03, 0, 0);
++MP1_RESEARCH_QUERY(candidate_soc_clock_raw, PPSMC_MSG_QueryVddcrSocClock, 0, 0);
++MP1_RESEARCH_QUERY(candidate_active_wgp_raw, PPSMC_MSG_QueryActiveWgp, 0, 0);
++MP1_RESEARCH_QUERY(candidate_features_arg0_raw, 0x3d, 0, 0);
++#undef MP1_RESEARCH_QUERY
++
++/* Keep the existing root-only research ABI; the backend owns its cache. */
++static int research_snapshot_get(char *buf, const struct kernel_param *kp)
++{
++	struct ps5_oberon_pm_snapshot snap;
++	int ret, i, n;
++
++	ret = ps5_oberon_pm_read_snapshot(&snap);
++	if (ret)
++		return ret;
++	n = scnprintf(buf, PAGE_SIZE,
++		      "start_ns=%llu end_ns=%llu gfxclk_mhz=%u df_pstate_raw=0x%08x cpu_rail_raw=%u gpu_rail_raw=%u\n",
++		      (unsigned long long)snap.start_ns,
++		      (unsigned long long)snap.end_ns,
++		      snap.gfx, snap.df, snap.cpu, snap.gpu);
++	for (i = 0; i < ARRAY_SIZE(snap.cores); i++)
++		n += scnprintf(buf + n, PAGE_SIZE - n,
++			       "core%d_pstate_raw=0x%08x\n", i, snap.cores[i]);
++	return n;
++}
++
++static const struct kernel_param_ops research_snapshot_ops = {
++	.get = research_snapshot_get,
++};
++module_param_cb(research_snapshot, &research_snapshot_ops, NULL, 0400);
++MODULE_PARM_DESC(research_snapshot, "Opt-in cached sequential Oberon raw telemetry snapshot");
++
+ static long mp1_query(unsigned long arg, u8 msgid)
+ {
+ 	struct mp1_query __user *uq = (struct mp1_query __user *)arg;
+@@ -835,15 +1790,7 @@
+ {
+ 	switch (cmd) {
+ 	case MP1_BOOST_ENTER:
+-	{
+-		u32 params[5];
+-		params[0] = 0x0;
+-		params[1] = 0x449cd;
+-		params[2] = (GPU_MHZ_MIN << 16) | CPU_MHZ_MIN;
+-		params[3] = (GPU_MHZ_MAX << 16) | CPU_MHZ_MAX;
+-		params[4] = 0x25c6a3c8;
+-		return mp1_universal_mode_enter(params);
+-	}
++		return ps5_mp1_enter_default_boost();
+ 
+ 	case MP1_BOOST_EXIT:
+ 		return mp1_universal_mode_exit();
+@@ -879,12 +1826,73 @@
+ 	.fops = &mp1_fops,
+ };
+ 
++/* Single boot-only process-context exercise before CPUfreq registration.
++ * Three intentional negative admissions, then exactly one owner query.
++ * On any acquired path, attempt release once; never retry a faulted queue.
++ */
++static int mp1_owner_boot_probe(void)
++{
++	struct mp1_msg msg = {};
++	u32 version = 0, mhz = 0;
++	u64 main_before, test_before;
++	int ret, a, b, c, release_ret, verify_ret;
++
++	if (!READ_ONCE(research_strict_owner) || !ps5_mp1_universal_inhibited() ||
++	    READ_ONCE(mp1_viola))
++		return -EOPNOTSUPP;
++	{
++		guard(mutex)(&mp1_mbox_mutex);
++		if (!bapm_status.recorded || bapm_status.table != 2 ||
++		    bapm_status.l3_ok != 80 || bapm_status.gfx_ok != 64 ||
++		    bapm_status.param_ok != 155 || !policy_records[3].accepted ||
++		    policy_records[3].ret || policy_records[2].attempts)
++			return -EOPNOTSUPP;
++	}
++	ret = ps5_mp1_send(PPSMC_MSG_GetSmuVersion, 0, &version);
++	if (ret || version != 0x00335a00)
++		return ret ?: -EOPNOTSUPP;
++	ret = mp1_owner_acquire();
++	if (ret)
++		return ret;
++	{
++		guard(mutex)(&mp1_mbox_mutex);
++		main_before = checked_main.completed;
++		test_before = checked_test.completed;
++	}
++	a = mp1fw_sendmsg(&msg, PPSMC_MSG_GetSmuVersion);
++	b = mp1fw_test_sendmsg(&msg, OBERON_TEST_MSG_QueryCpuRail);
++	{
++		guard(mutex)(&mp1_mbox_mutex);
++		c = mp1_core_mask_exchange(PPSMC_MSG_GetSmuVersion, 0, NULL);
++		ret = a == -EBUSY && b == -EBUSY && c == -EBUSY &&
++		      checked_main.completed == main_before &&
++		      checked_test.completed == test_before ? 0 : -EUCLEAN;
++	}
++	pr_info("MP1 lifecycle: normal admission main=%d test=%d batch=%d ret=%d\n", a, b, c, ret);
++	if (!ret)
++		ret = mp1_owner_query_gfx(&mhz);
++	pr_info("MP1 lifecycle: exclusive QueryGfxclk ret=%d raw_mhz=%u\n", ret, mhz);
++	release_ret = mp1_owner_release();
++	if (release_ret)
++		return release_ret;
++	if (ret)
++		return ret;
++	/* Ordinary admission works again; identity should be unchanged. */
++	verify_ret = ps5_mp1_send(PPSMC_MSG_GetSmuVersion, 0, &version);
++	return verify_ret ?: (version == 0x00335a00 ? 0 : -EUCLEAN);
++}
++
++
+ static int __init mp1_init(void)
+ {
+ 	int ret;
+ 	int mode = 0;
+ 
+-	mp1_universal_mode_exit();
++	if (READ_ONCE(research_strict_owner))
++		pr_info("MP1 strict owner: checked normal transport active; late suspend blocked\n");
++	ret = mp1_universal_mode_exit();
++	if (ps5_mp1_universal_inhibited())
++		pr_info("Universal Mode entry inhibited; initial exit ret=%d\n", ret);
+ 
+ 	pr_info("Set BAPM params\n");
+ 	mp1_get_wc_cpu(&mode);
+@@ -892,6 +1900,18 @@
+ 		mp1_set_wc_cpu(1);
+ 	}
+ 	mp1_set_bapm_param_set_all(&bapm_param_set_2);
++
++	if (READ_ONCE(research_owner_lifecycle)) {
++		ret = mp1_owner_boot_probe();
++		{
++			guard(mutex)(&mp1_mbox_mutex);
++			owner_probe_result = ret;
++		}
++		pr_info("MP1 lifecycle: boot probe ret=%d; actual suspend blocked\n", ret);
++		/* A failed handoff stays latched; report rather than pretending recovery. */
++		if (ret)
++			pr_err("MP1 lifecycle: probe failed; do not test suspend; reboot without lifecycle opt-in\n");
++	}
+ 
+ 	ret = misc_register(&mp1_misc_device);
+ 	if (ret)
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index cabdaad92502..1972ef2a73dc 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -185,6 +185,21 @@
+ int mp1_boost_enter(u32 cpu_mhz_min, u32 cpu_mhz_max, u32 gpu_mhz_min, u32 gpu_mhz_max);
+ int mp1_boost_exit(void);
+ 
++/* Legacy Universal Mode request bounds, not independently selectable
++ * CPU/GPU clocks. Keep CPUfreq and the legacy ioctl on the same profile.
++ */
++#define PS5_UM_CPU_MIN_MHZ	3200
++#define PS5_UM_CPU_MAX_MHZ	3500
++#define PS5_UM_GPU_MIN_MHZ	2000
++#define PS5_UM_GPU_MAX_MHZ	2230
++
++static inline int ps5_mp1_enter_default_boost(void)
++{
++	return mp1_boost_enter(PS5_UM_CPU_MIN_MHZ, PS5_UM_CPU_MAX_MHZ,
++			       PS5_UM_GPU_MIN_MHZ, PS5_UM_GPU_MAX_MHZ);
++}
++
++
+ extern struct mutex ps5_mp1_q0_lock;
+ 
+ ktime_t amdgpu_ps5_get_gfx_busy_ns(struct pci_dev *pdev);
+@@ -197,6 +212,63 @@
+ void mp1_viola_enable_wgps(void);
+ int ps5_mp1_send(u8 msgid, u32 arg, u32 *resp);
+ int ps5_mp1_query_gfxclk(u32 *mhz);
++int ps5_mp1_set_cpu_pstate(u32 pstate);
++bool ps5_mp1_uses_viola_fw(void);
++bool ps5_mp1_universal_inhibited(void);
++int ps5_mp1_percore_prepare(void);
++int ps5_mp1_percore_set(u32 mask, u32 pstate);
++int ps5_mp1_percore_verify(u32 p1_mask);
++
++/* Process-context, on-demand telemetry. Callers establish Oberon identity
++ * and device lifetime. Rail replies are raw and not certified millivolts.
++ */
++enum ps5_oberon_pm_channel {
++	PS5_OBERON_PM_GFXCLK_MHZ,
++	PS5_OBERON_PM_CPU_RAIL_RAW,
++	PS5_OBERON_PM_GPU_RAIL_RAW,
++	PS5_OBERON_PM_CHANNEL_COUNT,
++};
++/* Research-only sequential readback; not an atomic SoC snapshot. */
++struct ps5_oberon_pm_snapshot {
++	u64 start_ns, end_ns;
++	u32 cores[8];
++	u32 df, cpu, gpu, gfx;
++};
++int ps5_mp1_query_oberon_core_pstate(u32 core, u32 *raw);
++int ps5_mp1_query_oberon_df_pstate(u32 *raw);
++int ps5_mp1_query_oberon_smu_version(u32 *raw);
++int ps5_mp1_query_oberon_socclk(u32 *raw);
++int ps5_oberon_pm_read_socclk(u32 *mhz);
++int ps5_mp1_query_oberon_df_live(u32 *raw);
++int ps5_oberon_pm_read_df(u32 *raw);
++int ps5_oberon_pm_probe_version(u32 *raw);
++int ps5_oberon_pm_cached_version(u32 *raw);
++enum ps5_oberon_pm_candidate {
++	PS5_OBERON_CANDIDATE_INTERFACE,
++	PS5_OBERON_CANDIDATE_SOC_CLOCK,
++	PS5_OBERON_CANDIDATE_ACTIVE_WGP,
++	PS5_OBERON_CANDIDATE_FEATURES_ARG0,
++	PS5_OBERON_CANDIDATE_COUNT,
++};
++int ps5_mp1_query_oberon_candidate(enum ps5_oberon_pm_candidate candidate, u32 *raw);
++int ps5_oberon_pm_probe_candidate(enum ps5_oberon_pm_candidate candidate, u32 *raw);
++int ps5_oberon_pm_cached_candidate(enum ps5_oberon_pm_candidate candidate, u32 *raw);
++
++bool ps5_mp1_oberon_research_enabled(void);
++void ps5_mp1_oberon_research_disable(void);
++int ps5_oberon_pm_read_snapshot(struct ps5_oberon_pm_snapshot *out);
++int ps5_oberon_pm_read(enum ps5_oberon_pm_channel channel, u32 *value);
++void ps5_oberon_pm_invalidate(void);
++int ps5_mp1_oberon_gfxclk_cached(u32 *mhz);
++void ps5_mp1_oberon_gfxclk_invalidate(void);
++int ps5_mp1_query_oberon_rail(bool gpu, u32 *raw);
++struct ps5_oberon_rail_pair {
++	u64 start_ns, end_ns;
++	u32 cpu, gpu;
++};
++int ps5_mp1_query_oberon_rail_live(bool gpu, u32 *raw);
++int ps5_oberon_pm_read_rails(struct ps5_oberon_rail_pair *out);
++
+ int ps5_mp1_request_gfxclk(u32 mhz);
+ void ps5_gpufreq_resync(void);
+ int ps5_soc_temp(int *millidegrees);
+diff --git a/include/trace/events/ps5_mp1.h b/include/trace/events/ps5_mp1.h
+new file mode 100644
+index 000000000..e5530cd5a519
+--- /dev/null
++++ b/include/trace/events/ps5_mp1.h
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM ps5_mp1
++
++#if !defined(_TRACE_PS5_MP1_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_PS5_MP1_H
++
++#include <linux/tracepoint.h>
++
++TRACE_EVENT(ps5_mp1_reply,
++	TP_PROTO(const char *queue, u8 id, u32 arg, u32 extra,
++		 u32 extra_arg, u32 status, u32 reply),
++	TP_ARGS(queue, id, arg, extra, extra_arg, status, reply),
++	TP_STRUCT__entry(
++		__string(queue, queue)
++		__field(u8, id)
++		__field(u32, arg)
++		__field(u32, extra)
++		__field(u32, extra_arg)
++		__field(u32, status)
++		__field(u32, reply)
++	),
++	TP_fast_assign(
++		__assign_str(queue);
++		__entry->id = id;
++		__entry->arg = arg;
++		__entry->extra = extra;
++		__entry->extra_arg = extra_arg;
++		__entry->status = status;
++		__entry->reply = reply;
++	),
++	TP_printk("queue=%s id=0x%02x arg=0x%08x extra=%u extra_arg=0x%08x status=0x%08x reply=0x%08x",
++		  __get_str(queue), __entry->id, __entry->arg, __entry->extra,
++		  __entry->extra_arg, __entry->status, __entry->reply)
++);
++
++/* Requested arguments, not independent evidence of actual firmware policy. */
++TRACE_EVENT(ps5_mp1_universal,
++	TP_PROTO(u32 p0, u32 p1, u32 p2, u32 p3, u32 p4, bool serialized, int ret),
++	TP_ARGS(p0, p1, p2, p3, p4, serialized, ret),
++	TP_STRUCT__entry(
++		__field(u32, p0)
++		__field(u32, p1)
++		__field(u32, p2)
++		__field(u32, p3)
++		__field(u32, p4)
++		__field(bool, serialized)
++		__field(int, ret)
++	),
++	TP_fast_assign(
++		__entry->p0 = p0;
++		__entry->p1 = p1;
++		__entry->p2 = p2;
++		__entry->p3 = p3;
++		__entry->p4 = p4;
++		__entry->serialized = serialized;
++		__entry->ret = ret;
++	),
++	TP_printk("p0=0x%08x p1=0x%08x p2=0x%08x p3=0x%08x p4=0x%08x serialized=%u ret=%d",
++		  __entry->p0, __entry->p1, __entry->p2, __entry->p3,
++		  __entry->p4, (unsigned int)__entry->serialized, __entry->ret)
++);
++
++#endif
++
++#include <trace/define_trace.h>

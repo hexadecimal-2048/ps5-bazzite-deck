@@ -1,0 +1,38 @@
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 87bd926e5e2e..fac2e0f7b72f 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -1095,10 +1095,17 @@
+ #ifdef CONFIG_X86_PS5
+ 	/* lets the HDMI bridge driver re-arm the output when the sink re-announces */
+ 	ps5_hdmi_register_drm(adev_to_drm(adev));
+-	/* With the Viola firmware amdgpu's own file works; a second one failed with -EEXIST. */
+-	if (!amdgpu_ps5_viola_fw(adev) && device_create_file(adev->dev, &ps5_dev_attr_gpu_busy))
+-		drm_info(adev_to_drm(adev), "PS5: gpu_busy_percent not created (already there?)\n");
+-	{
++	/* Viola uses normal PM. Opt-in original Oberon uses restricted PM.
++	 * Keep the legacy fallback for all other existing configurations.
++	 */
++	if (!amdgpu_ps5_viola_fw(adev) && !amdgpu_oberon_busy_match(adev)) {
++		if (device_create_file(adev->dev, &ps5_dev_attr_gpu_busy))
++			drm_info(adev_to_drm(adev), "PS5: gpu_busy_percent not created (already there?)\n");
++		else
++			adev->ps5_legacy_busy_registered = true;
++	}
++	/* R07: the restricted PM hwmon owns both sensors on Oberon. */
++	if (!amdgpu_oberon_hwmon_match(adev)) {
+ 		int t;
+ 
+ 		if (!ps5_soc_temp(&t)) {
+@@ -1162,8 +1169,10 @@
+ 
+ #ifdef CONFIG_X86_PS5
+ 	ps5_hdmi_unregister_drm(adev_to_drm(adev));
+-	if (!amdgpu_ps5_viola_fw(adev))
++	if (adev->ps5_legacy_busy_registered) {
+ 		device_remove_file(adev->dev, &ps5_dev_attr_gpu_busy);
++		adev->ps5_legacy_busy_registered = false;
++	}
+ 	if (ps5_hwmon) {
+ 		hwmon_device_unregister(ps5_hwmon);
+ 		ps5_hwmon = NULL;
