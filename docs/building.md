@@ -129,6 +129,13 @@ signed.
   `podman build -f image/Containerfile .`.
 - Loader: `bash loader/build.sh` (clang-18, lld-18).
 
+## Checking kernel changes
+
+`bash kernel/scripts/check.sh [base]` assembles the kernel source as `kernel/build.sh` does, at `base` (default
+`origin/main`) and from the working tree, then runs `checkpatch --strict` on the lines the change adds and builds
+every object our patches touch with `W=1`, the amdgpu module whole: no checkpatch error or warning, and no compiler
+warning in a file we change. The **Kernel check** workflow runs it on every pull request that touches `kernel/`.
+
 ## GitHub setup
 
 - Settings → Actions → General → Workflow permissions: *Read and write*.
