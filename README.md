@@ -22,7 +22,7 @@ Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not
 |---|---|
 | `kernel/` | the PS5 kernel: Linux, rmux's PS5 patch set (`kernel/base`) and `kernel/patches/series` |
 | `loader/` | bazzite-bootc-loader: the official ps5-linux-loader with `loader/patches` |
-| `image/` | the image: `Containerfile`, the PS5 files (`system_files/`), RADV and DirectMesh (`mesa/`), drivers (`kmods/`), the disk image (`disk/`) |
+| `image/` | the image: `Containerfile`, the PS5 files, one folder per feature (`features/`), RADV and DirectMesh (`mesa/`), drivers (`kmods/`), the disk image (`disk/`) |
 | `tools/` | what you run yourself (`ps5-report.sh`, `ps5-m2-install.sh`, `gpt-first-lba.py`) and the release scripts |
 | `tests/` | script tests and property tests (`bash tests/props/run.sh`) |
 | `docs/` | [how it's built](docs/building.md) and what it changes in Bazzite Deck, [releasing](docs/releasing.md), [testing](docs/testing.md), release notes |

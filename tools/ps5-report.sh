@@ -316,6 +316,8 @@ def collect(root=P('/'), model='unknown', gameos='unknown', provenance=None):
     # No marketing model inferred from PCI alone. Distinguish family candidates.
     families={'0x13fb':'oberon-13fb','0x13fc':'oberon-13fc','0x13db':'oberon-13db','0x13da':'viola-13da','0x13dc':'viola-13dc'}
     result['gpu_candidates']=[{'bdf':d['bdf'],'pci_family':families[d['device']['value']]} for d in result['pci'] if d['vendor'].get('value')=='0x1002' and d['device'].get('value') in families]
+    # The kernel's own identity (/sys/firmware/ps5, kernel-foundation kernels); absent on older kernels.
+    result['kernel_identity']={k:read(sys/'firmware/ps5'/k,r'[a-z]+|0x[0-9a-f]+|[01]') for k in ('model','gpu_device','gpu_revision','cpu_model','cpuid','cpu_matches','salina','smu_version')}
     status=read(sys/'kernel/debug/ps5_mp1/telemetry_status')
     result['telemetry_admission']={'status':status['status'],'fields':{},'note':'Boot admission result and last observed replies; observed is not admitted. No new firmware query.'}
     for line in status.get('value','').splitlines():

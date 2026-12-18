@@ -22,16 +22,28 @@ class GpuIds(unittest.TestCase):
         self.assertTrue(m, f"{path}: no GPU id list found")
         return m
 
+    MODEL = "image/features/base/files/usr/libexec/ps5/model.sh"
+
+    def model_ids(self, name):
+        """GPU ids model.sh maps to a model name."""
+        out = set()
+        for ids, model in re.findall(r"^\s+((?:0x13[0-9a-f]{2}\|?)+)\) echo (\w+) ;;$", read(self.MODEL), re.M):
+            if model == name:
+                out |= {i[2:] for i in ids.split("|")}
+        return out
+
     def test_directmesh(self):
         mesa = set(re.findall(r"^\+\s+case 0x(13[0-9a-f]{2}):", read("image/mesa/directmesh/0001-ps5-pci-id.patch"), re.M))
-        for path in ("image/system_files/usr/lib/systemd/user-environment-generators/60-ps5-directmesh",
-                     "image/system_files/usr/bin/ps5-directmesh"):
-            alts = self.ids(path, r"0x13\(([0-9a-f|]+)\)").group(1).split("|")
-            self.assertEqual({"13" + a for a in alts}, mesa, path)
+        self.assertEqual(self.model_ids("original") | self.model_ids("revised"), mesa, "Oberon in model.sh")
+        for path in ("image/features/graphics/files/usr/lib/systemd/user-environment-generators/60-ps5-directmesh",
+                     "image/features/graphics/files/usr/bin/ps5-directmesh"):
+            self.assertIn("ps5_is_oberon", read(path), path)
 
     def test_pro(self):
-        for path in ("image/system_files/usr/bin/ps5-perf", "image/system_files/usr/bin/ps5-first-boot", "tools/ps5-report.sh"):
-            self.assertRegex(read(path), r"13d\[ac\]", f"{path}: the Pro is 13da and 13dc")
+        self.assertEqual(self.model_ids("pro"), {"13da", "13dc"}, "the Pro is 13da and 13dc")
+        for path in ("image/features/power/files/usr/bin/ps5-perf", "image/features/install/files/usr/bin/ps5-first-boot"):
+            self.assertIn("ps5_is_pro", read(path), path)
+        self.assertRegex(read("tools/ps5-report.sh"), r"13d\[ac\]", "ps5-report: the Pro is 13da and 13dc")
 
 
 class Changelog(unittest.TestCase):
@@ -66,7 +78,7 @@ class ModuleOptions(unittest.TestCase):
 
     def used(self):
         files = ["tools/ps5-report.sh", "README.md"] + \
-            glob.glob(repo_file("image/system_files/**/*"), recursive=True) + glob.glob(repo_file("docs/*.md"))
+            glob.glob(repo_file("image/features/*/files/**/*"), recursive=True) + glob.glob(repo_file("docs/*.md"))
         out = set()
         for f in files:
             f = repo_file(f)

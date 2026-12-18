@@ -28,8 +28,8 @@ initramfs emergency shell, `ps5-rollback` does that by itself (below). The files
 
 ## What the image changes
 
-`image/build_files/build.sh` makes these changes to `ghcr.io/ublue-os/bazzite-deck:stable`, then copies
-`image/system_files/` over it.
+`image/build_files/build.sh` makes these changes to `ghcr.io/ublue-os/bazzite-deck:stable`, then lays each
+`image/features/*/files/` over it and enables the units its `units` file lists ([features](../image/features/README.md)).
 
 ### PS5 hardware
 
@@ -110,14 +110,14 @@ sed -i "s|^BIB_IMAGE=.*|BIB_IMAGE=quay.io/centos-bootc/bootc-image-builder@$D|" 
 ## Signing
 
 CI signs every pushed image with cosign when the `SIGNING_SECRET` secret is set. With
-`image/system_files/etc/pki/containers/ps5-bazzite-bootc.pub` in place, the image carries a containers policy that
+`image/features/updates/files/etc/pki/containers/ps5-bazzite-bootc.pub` in place, the image carries a containers policy that
 only accepts signed images from this repository, and CI refuses to push unsigned. A console checks signatures once it
 switches with `sudo bootc switch --enforce-container-sigpolicy ghcr.io/vivalavent/ps5-bazzite-bootc:stable`.
 
 ```sh
 cosign generate-key-pair      # empty password; keep cosign.key private and out of git
 gh secret set SIGNING_SECRET --repo VivaLaVent/ps5-bazzite-deck < cosign.key
-install -Dm644 cosign.pub image/system_files/etc/pki/containers/ps5-bazzite-bootc.pub
+install -Dm644 cosign.pub image/features/updates/files/etc/pki/containers/ps5-bazzite-bootc.pub
 ```
 
 Push the signing secret first and the public key in a later commit, so the image that starts enforcing is already
