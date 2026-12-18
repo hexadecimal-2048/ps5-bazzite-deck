@@ -49,3 +49,5 @@
 30-salina/ps5-mts-to-ethernet-sony.patch           # the Ethernet driver in drivers/net/ethernet/sony
 30-salina/ps5-icc-catalog.patch                    # ICC format, services and command names in <linux/ps5/icc.h>, no code change
 20-platform/ps5-hardware-ids.patch                 # PCI, GPU and Salina IDs in <linux/ps5/ids.h>, no code change
+30-salina/ps5-salina-regs.patch                    # Salina glue register map in <linux/ps5/salina.h>, no code change
+20-platform/ps5-research-catalog.patch             # every decoded GameOS value in <linux/ps5/>, no code change
