@@ -1,5 +1,5 @@
 """Things that must agree across files, each one broken once before."""
-import glob, os, re, sys, unittest
+import glob, os, re, subprocess, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
 from common import repo_file
@@ -31,6 +31,28 @@ class GpuIds(unittest.TestCase):
             if model == name:
                 out |= {i[2:] for i in ids.split("|")}
         return out
+
+    def model(self, files):
+        """What the library's three functions say for a fake root holding these files."""
+        with tempfile.TemporaryDirectory() as root:
+            for path, value in files.items():
+                os.makedirs(os.path.dirname(root + path), exist_ok=True)
+                with open(root + path, "w", encoding="utf-8") as f:
+                    f.write(value + "\n")
+            script = '. "$1"; ps5_model; ps5_is_oberon && echo oberon; ps5_is_pro && echo pro; true'
+            run = subprocess.run(["sh", "-c", script, "sh", repo_file(self.MODEL)], env={"PS5_ROOT": root},
+                                 capture_output=True, text=True, check=True)
+            self.assertEqual(run.stderr, "")
+            return run.stdout.split()
+
+    def test_library(self):
+        """kf-r06: a rename turned ps5_model into ps5_ps5_model; only the ps5_is_* helpers were checked."""
+        gpu = "/sys/bus/pci/devices/0000:20:00.0/device"
+        self.assertEqual(self.model({gpu: "0x13fb"}), ["original", "oberon"])
+        self.assertEqual(self.model({gpu: "0x13db"}), ["revised", "oberon"])
+        self.assertEqual(self.model({gpu: "0x13dc"}), ["pro", "pro"])
+        self.assertEqual(self.model({}), ["unknown"])
+        self.assertEqual(self.model({"/sys/firmware/ps5/model": "pro", gpu: "0x13fb"}), ["pro", "pro"], "the kernel's answer first")
 
     def test_directmesh(self):
         mesa = set(re.findall(r"^\+\s+case 0x(13[0-9a-f]{2}):", read("image/mesa/directmesh/0001-ps5-pci-id.patch"), re.M))
