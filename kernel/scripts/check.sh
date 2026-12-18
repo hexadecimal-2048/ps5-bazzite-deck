@@ -51,9 +51,11 @@ if [ ! -s "$W/change.diff" ]; then
   echo "no kernel source change"
 else
   git -C "$W/head" diff --stat "$BT" "$HT" | tail -1
-  # new files need no MAINTAINERS entry here; the series carries no commit messages to check
-  "$W/head/scripts/checkpatch.pl" --strict --no-tree --no-signoff --terse --show-types \
-    --ignore FILE_PATH_CHANGES,COMMIT_MESSAGE,MISSING_SIGN_OFF "$W/change.diff" > "$W/checkpatch.txt" || true
+  # new files need no MAINTAINERS entry here; the series carries no commit messages to check.
+  # --root lets checkpatch learn the CamelCase names the kernel already has (idVendor and the like);
+  # it keeps that list in a cache file in the current directory, so run it from $W.
+  (cd "$W" && "$W/head/scripts/checkpatch.pl" --strict --root="$W/head" --no-signoff --terse --show-types \
+    --ignore FILE_PATH_CHANGES,COMMIT_MESSAGE,MISSING_SIGN_OFF "$W/change.diff") > "$W/checkpatch.txt" || true
   # a line that only moved or was re-indented (the same text, ignoring whitespace, is removed in the same file)
   # is old code: it is not this change's to fix, so only findings on new lines count
   python3 - "$W/change.diff" "$W/checkpatch.txt" > "$W/findings.txt" << 'EOF'
