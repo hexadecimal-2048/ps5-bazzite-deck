@@ -36,3 +36,5 @@ ps5-oberon-sata-applicability.patch
 ps5-oberon-telemetry-lifecycle.patch # Oberon telemetry lifecycle and reporting
 ps5-tmr-reclaim.patch          # early TMR discovery and E820 memory reclamation
 ps5-oberon-ariel-lpm.patch      # Ariel USB3 link power management
+ps5-mts-vlan-rx.patch           # Ethernet 802.1Q receive (upstream #84)
+ps5-viola-cpu-name.patch        # PS5 Pro CPU name (upstream #68)
