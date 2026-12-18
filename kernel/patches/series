@@ -47,3 +47,5 @@
 20-platform/ps5-kconfig-optional.patch             # PS5_BUZZER, PS5_LED, PS5_CEC options (default y)
 30-salina/ps5-rtc-to-drivers-rtc.patch             # the clock driver in drivers/rtc as RTC_DRV_PS5
 30-salina/ps5-mts-to-ethernet-sony.patch           # the Ethernet driver in drivers/net/ethernet/sony
+30-salina/ps5-icc-catalog.patch                    # ICC format, services and command names in <linux/ps5/icc.h>, no code change
+20-platform/ps5-hardware-ids.patch                 # PCI, GPU and Salina IDs in <linux/ps5/ids.h>, no code change
