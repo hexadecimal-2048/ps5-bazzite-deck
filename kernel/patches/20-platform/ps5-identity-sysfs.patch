@@ -55,7 +55,7 @@ index 000000000..fe8eef7fa
 +		("0x00335a00"), read by the SPCIE and MP1 drivers. Zero until
 +		that driver has probed.
 diff --git a/arch/x86/platform/ps5/identity.c b/arch/x86/platform/ps5/identity.c
-index 53a0b7d8e..9073de9d5 100644
+index 53a0b7d8e..417a81a6f 100644
 --- a/arch/x86/platform/ps5/identity.c
 +++ b/arch/x86/platform/ps5/identity.c
 @@ -4,11 +4,13 @@
@@ -72,7 +72,7 @@ index 53a0b7d8e..9073de9d5 100644
  
  #include <asm/cpuid/api.h>
  #include <asm/pci-direct.h>
-@@ -114,3 +116,65 @@ const char *ps5_model_name(enum ps5_model model)
+@@ -114,3 +116,100 @@ const char *ps5_model_name(enum ps5_model model)
  	}
  }
  EXPORT_SYMBOL_GPL(ps5_model_name);
@@ -91,22 +91,57 @@ index 53a0b7d8e..9073de9d5 100644
 +	return sysfs_emit(buf, "%s\n", ps5_model_ids[ps5_ident.model]);
 +}
 +
-+#define PS5_IDENT_ATTR(field, fmt)					\
-+static ssize_t field##_show(struct kobject *kobj,			\
-+			    struct kobj_attribute *attr, char *buf)	\
-+{									\
-+	return sysfs_emit(buf, fmt "\n", READ_ONCE(ps5_ident.field));	\
-+}									\
-+static struct kobj_attribute field##_attr = __ATTR_RO(field)
++static ssize_t gpu_device_show(struct kobject *kobj, struct kobj_attribute *attr,
++			       char *buf)
++{
++	return sysfs_emit(buf, "0x%04x\n", ps5_ident.gpu_device);
++}
++
++static ssize_t gpu_revision_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%02x\n", ps5_ident.gpu_revision);
++}
++
++static ssize_t cpu_model_show(struct kobject *kobj, struct kobj_attribute *attr,
++			      char *buf)
++{
++	return sysfs_emit(buf, "0x%02x\n", ps5_ident.cpu_model);
++}
++
++static ssize_t cpuid_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	return sysfs_emit(buf, "0x%06x\n", ps5_ident.cpuid);
++}
++
++static ssize_t cpu_matches_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", ps5_ident.cpu_matches);
++}
++
++/* Set once by SPCIE and MP1, possibly after the directory appears. */
++static ssize_t salina_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	return sysfs_emit(buf, "0x%06x\n", READ_ONCE(ps5_ident.salina));
++}
++
++static ssize_t smu_version_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "0x%08x\n", READ_ONCE(ps5_ident.smu_version));
++}
 +
 +static struct kobj_attribute model_attr = __ATTR_RO(model);
-+PS5_IDENT_ATTR(gpu_device, "0x%04x");
-+PS5_IDENT_ATTR(gpu_revision, "0x%02x");
-+PS5_IDENT_ATTR(cpu_model, "0x%02x");
-+PS5_IDENT_ATTR(cpuid, "0x%06x");
-+PS5_IDENT_ATTR(cpu_matches, "%d");
-+PS5_IDENT_ATTR(salina, "0x%06x");
-+PS5_IDENT_ATTR(smu_version, "0x%08x");
++static struct kobj_attribute gpu_device_attr = __ATTR_RO(gpu_device);
++static struct kobj_attribute gpu_revision_attr = __ATTR_RO(gpu_revision);
++static struct kobj_attribute cpu_model_attr = __ATTR_RO(cpu_model);
++static struct kobj_attribute cpuid_attr = __ATTR_RO(cpuid);
++static struct kobj_attribute cpu_matches_attr = __ATTR_RO(cpu_matches);
++static struct kobj_attribute salina_attr = __ATTR_RO(salina);
++static struct kobj_attribute smu_version_attr = __ATTR_RO(smu_version);
 +
 +static struct attribute *ps5_ident_attrs[] = {
 +	&model_attr.attr,
