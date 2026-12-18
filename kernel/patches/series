@@ -53,3 +53,4 @@
 20-platform/ps5-research-catalog.patch             # every decoded GameOS value in <linux/ps5/>, no code change
 20-platform/ps5-identity.patch                     # ps5_identity(): which console, set once at boot
 30-salina/ps5-icc-request.patch                    # icc_msg_init()/icc_exchange(): one ICC request builder
+30-salina/ps5-salina-iopoll.patch                  # Salina reset and SATA PHY waits on readl_poll_timeout_atomic()
