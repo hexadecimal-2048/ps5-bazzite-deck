@@ -52,3 +52,4 @@
 30-salina/ps5-salina-regs.patch                    # Salina glue register map in <linux/ps5/salina.h>, no code change
 20-platform/ps5-research-catalog.patch             # every decoded GameOS value in <linux/ps5/>, no code change
 20-platform/ps5-identity.patch                     # ps5_identity(): which console, set once at boot
+30-salina/ps5-icc-request.patch                    # icc_msg_init()/icc_exchange(): one ICC request builder
