@@ -33,4 +33,4 @@ Not affiliated with Bazzite, Universal Blue or Sony. Ask here or on Discord, not
 
 ## License
 
-The project's own scripts and tooling are under the [BSD Zero Clause License](LICENSE), the most permissive terms, no attribution required. The patches under `loader/`, `kernel/` and `image/mesa/` are modifications of their upstream projects (the ps5-linux loader, the Linux kernel, Mesa) and stay under those projects' licenses.
+The project's own scripts and tooling are under the [BSD Zero Clause License](LICENSE), the most permissive terms, no attribution required. The patches under `loader/`, `kernel/` and `image/mesa/` are modifications of their upstream projects (the ps5-linux loader, the Linux kernel, Mesa) and stay under those projects' licenses: the kernel patches are GPL-2.0-only, see [kernel/LICENSE.md](kernel/LICENSE.md).
