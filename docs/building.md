@@ -130,6 +130,21 @@ signed.
   `podman build -f image/Containerfile .`.
 - Loader: `bash loader/build.sh` (clang-18, lld-18).
 
+## Working on the kernel patches
+
+`kernel/patches/series` lists every patch in apply order; the folders group them by part of the console (`10-power`,
+`20-platform`, `30-salina`, `40-mp1`, `50-gpu`, `60-display`, `70-connectivity`; `00-base` carries rmux's part of
+files the stable kernel changed under his patch). Each patch is a `git format-patch` mail with its author, date and
+message. To change one, work in a git tree and write the result back:
+
+```sh
+bash kernel/scripts/tree.sh ~/ps5-kernel          # Linux + kernel/base + one commit per patch, base tagged ps5-base
+cd ~/ps5-kernel && git rebase -i ps5-base          # edit, fix up or reorder commits
+bash ~/ps5-bazzite-deck/kernel/scripts/refresh.sh ~/ps5-kernel   # the commits back into kernel/patches, in series order
+```
+
+A new patch is a new line in `series` (in its folder) and a new commit in the same position.
+
 ## Checking kernel changes
 
 `bash kernel/scripts/check.sh [base]` assembles the kernel source as `kernel/build.sh` does, at `base` (default

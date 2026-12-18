@@ -13,7 +13,7 @@ N=$(git -C "$W/official" rev-list --count "$UPSTREAM_REVIEWED..HEAD" 2>/dev/null
 echo "main at $(git -C "$W/official" rev-parse --short HEAD), reviewed up to ${UPSTREAM_REVIEWED:0:7}: $N new commits"
 if [ "$N" != 0 ]; then
   echo; echo "| commit | date | change | kernel files | also changed by our series |"; echo "|---|---|---|---|---|"
-  OURS=$(sed -n 's|^+++ b/||p' "$SRC"/kernel/patches/*.patch | sort -u)
+  OURS=$(find "$SRC/kernel/patches" -name '*.patch' -not -path '*/mwifiex/*' -exec sed -n 's|^+++ b/||p' {} + | sort -u)
   for c in $(git -C "$W/official" rev-list --reverse "$UPSTREAM_REVIEWED..HEAD"); do
     # the kernel files whose part of linux.patch this commit changed
     F=$(python3 - "$W/official" "$c" <<'PY'
