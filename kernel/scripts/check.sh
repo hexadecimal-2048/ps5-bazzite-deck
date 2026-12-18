@@ -15,33 +15,32 @@ B=$SRC/kernel/build.sh
 
 # what build.sh pins and how it applies rmux's patch, read from build.sh itself so the two cannot drift
 TAG=$(sed -n 's/^KERNEL_TAG=//p' "$B")
-PIN=$(sed -n 's/^git -C work\/ps5-linux-patches checkout -q \([0-9a-f]*\).*/\1/p' "$B")
 AMD=drivers/gpu/drm/amd
 EXCLUDES=$(sed -n '/apply --exclude=/,/linux.patch$/p' "$B" | grep -o -- '--exclude=[^ \\]*' | sed "s|\$AMD|$AMD|")
-[ -n "$TAG" ] && [ -n "$PIN" ] && [ -n "$EXCLUDES" ] || { echo "could not read the kernel pins from $B"; exit 1; }
+[ -n "$TAG" ] && [ -n "$EXCLUDES" ] || { echo "could not read the kernel pins from $B"; exit 1; }
 
-echo "==> sources: Linux $TAG, rmux $PIN, base $BASE"
+echo "==> sources: Linux $TAG, base $BASE"
 [ -d "$W/linux" ] || git clone -q --depth 1 --branch "$TAG" "${LINUX_URL:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}" "$W/linux"
-[ -d "$W/rmux" ] || git clone -q https://github.com/VivaLaVent/ps5-linux-patches-rmux "$W/rmux"
-git -C "$W/rmux" checkout -q "$PIN"
 
-# assemble <name> <patches dir>: Linux + rmux + series, committed so the two trees can be compared
+# assemble <name> <kernel dir>: Linux + base/linux.patch + patches/series, committed so the two trees can be compared
 assemble() {
-  local t=$W/$1 p=$2
+  local t=$W/$1 p=$2/patches
   rm -rf "$t"; git -C "$W/linux" worktree prune
   git -C "$W/linux" -c advice.detachedHead=false worktree add -q --detach "$t" "$TAG"
   # shellcheck disable=SC2086
-  git -C "$t" apply $EXCLUDES "$W/rmux/linux.patch"
+  git -C "$t" apply $EXCLUDES "$2/base/linux.patch"
   for s in $(grep -o '^[^# ]*\.patch' "$p/series"); do
     git -C "$t" apply "$p/$s" || { echo "FAIL: $s does not apply ($1)"; return 1; }
   done
   git -C "$t" add -A
   git -C "$t" -c user.name=check -c user.email=check@localhost commit -qm "$1"
 }
-rm -rf "$W/base-patches"; mkdir -p "$W/base-patches"
-git -C "$SRC" archive "$BASE" kernel/patches | tar -x -C "$W/base-patches" --strip-components=2
-assemble base "$W/base-patches"
-assemble head "$SRC/kernel/patches"
+rm -rf "$W/base-kernel"; mkdir -p "$W/base-kernel"
+git -C "$SRC" archive "$BASE" kernel | tar -x -C "$W/base-kernel" --strip-components=1
+# a BASE from before kernel/base was vendored built from the same rmux commit, byte for byte (kernel/base/SHA256SUMS)
+[ -f "$W/base-kernel/base/linux.patch" ] || cp -r "$SRC/kernel/base" "$W/base-kernel/"
+assemble base "$W/base-kernel"
+assemble head "$SRC/kernel"
 BT=$(git -C "$W/base" rev-parse HEAD); HT=$(git -C "$W/head" rev-parse HEAD)
 fail=0
 
@@ -61,7 +60,7 @@ else
 fi
 
 echo "==> W=1 build of every object the PS5 patches touch"
-cp "$W/rmux/.config" "$W/head/.config"
+cp "$SRC/kernel/base/config" "$W/head/.config"
 C=$W/head/.config
 # build.sh's own config edits, then what only a compile check can do without (no BTF, no symbol versions)
 eval "$(grep -E '^(cfg\(\)|cfg |for o in .*cfg )' "$B")"

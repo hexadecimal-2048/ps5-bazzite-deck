@@ -1,6 +1,6 @@
 # Upstream review: ps5-linux/ps5-linux-patches
 
-This kernel is built from rmux's patch set (`ps5-linux-patches-rmux`, `8de2aff`) and our `patches/series`. It is
+This kernel is built from rmux's patch set (`8de2aff`, kept in `base/`) and our `patches/series`. It is
 not rebased onto `ps5-linux/ps5-linux-patches`: the two forked from the same commit (`53809a3`, #66, 1 November
 2026) and have since gone their own ways in the display stack, the CPU clock driver and most PS5 drivers. Instead,
 each upstream commit is reviewed and either ported here as a patch of our own (credited to it), held with a

@@ -1,6 +1,7 @@
 #!/bin/bash
 # What is new upstream? Kernel: ps5-linux/ps5-linux-patches after the commit we last reviewed (kernel/upstream.env,
-# kernel/UPSTREAM.md); our base, rmux's patch set, is frozen since his repository was removed in November 2026.
+# kernel/UPSTREAM.md); our base, rmux's patch set, is kept in kernel/base since his repository was removed in
+# November 2026.
 # Loader: do our patches still apply to the main branch of the loader in loader/pins.env. Read-only; Markdown report.
 set -uo pipefail
 SRC=$(cd "$(dirname "$0")/.." && pwd); W=${1:-$(mktemp -d)}; mkdir -p "$W"

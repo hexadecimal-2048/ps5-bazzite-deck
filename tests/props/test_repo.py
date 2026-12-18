@@ -56,14 +56,11 @@ class Writing(unittest.TestCase):
 class ModuleOptions(unittest.TestCase):
     """Every option of our kernel code that the image, the scripts or the docs name has to exist, or setting it
     does nothing (removed switches were still in ps5-report and the notes, v3.3)."""
-    # defined in rmux's linux.patch, which isn't in this repository
-    RMUX = {("amdgpu", "ps5_cu_unlock"), ("amdgpu", "force_1080p"), ("amdgpu", "ps5_vram_limit")}
-
     def defined(self):
         out = set()
         series = re.findall(r"^([^#\s]+\.patch)", read("kernel/patches/series"), re.M)
-        for p in series:
-            for name in re.findall(r"^\+.*module_param(?:_named|_cb|_array)?\(\s*(\w+)", read(f"kernel/patches/{p}"), re.M):
+        for p in ["base/linux.patch"] + [f"patches/{p}" for p in series]:
+            for name in re.findall(r"^\+.*module_param(?:_named|_cb|_array)?\(\s*(\w+)", read(f"kernel/{p}"), re.M):
                 out.add(name)
         return out
 
@@ -88,7 +85,7 @@ class ModuleOptions(unittest.TestCase):
     def test_options_exist(self):
         have = self.defined()
         missing = sorted(f"{m}.{p} in {os.path.relpath(f, repo_file(''))}" for m, p, f in self.used()
-                         if p not in have and (m, p) not in self.RMUX)
+                         if p not in have)
         self.assertEqual(missing, [])
 
 

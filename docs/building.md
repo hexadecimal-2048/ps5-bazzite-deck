@@ -96,7 +96,8 @@ doesn't match its checksum.
 | Out-of-tree drivers | `image/kmods/modules.list` |
 | Pairing importer | `image/build_files/fetch-bt-sync.sh` |
 | Loader commit and payload SDK | `loader/pins.env` |
-| Kernel tag, rmux's patches, image builder, Wi-Fi driver | `kernel/build.sh` |
+| Kernel tag, image builder, Wi-Fi driver | `kernel/build.sh` |
+| rmux's patch set and config, VCN firmware source | `kernel/base/` (`PROVENANCE.md`, `SHA256SUMS`) |
 
 Promoting a release (`tools/release.sh --promote vX.Y`) runs `pin-kernel.yml`, which pins its kernel RPM. Move the
 bootc-image-builder pin on purpose, in its own commit:
