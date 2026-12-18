@@ -10,6 +10,6 @@ mapfile -t C < <(git -C "$DIR" rev-list --reverse ps5-base..HEAD)
 [ ${#P[@]} = ${#C[@]} ] || { echo "the series has ${#P[@]} patches, $DIR has ${#C[@]} commits after ps5-base"; exit 1; }
 for i in "${!P[@]}"; do
   mkdir -p "$(dirname "$K/patches/${P[i]}")"
-  git -C "$DIR" format-patch -q -1 -p -N --zero-commit --no-signature --stdout "${C[i]}" | sed 1d > "$K/patches/${P[i]}"
+  git -C "$DIR" format-patch -q -1 -p -M -N --zero-commit --no-signature --stdout "${C[i]}" | sed 1d > "$K/patches/${P[i]}"
 done
 echo "${#P[@]} patches written; git diff shows what changed"
