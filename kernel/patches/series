@@ -58,3 +58,4 @@
 30-salina/ps5-buzzer-stop.patch                    # buzzer pattern stop without deadlock (#83)
 50-gpu/ps5-gfx1013-pasid-flush.patch               # MMIO PASID flush on every GFX1013 ID (#83)
 70-connectivity/ps5-iw620-lk-cleanup.patch         # IW620 link key work cleanup (#83)
+20-platform/ps5-identity-sysfs.patch               # /sys/firmware/ps5: the identity for userspace
