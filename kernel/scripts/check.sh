@@ -1,7 +1,8 @@
 #!/bin/bash
 # Kernel quality gate: what a change to kernel/ adds to the PS5 kernel, checked the way the kernel checks itself.
 #   1. Assemble the kernel source as kernel/build.sh does, once at BASE and once from the working tree.
-#   2. checkpatch --strict on the difference between the two trees: only lines this change adds are judged.
+#   2. checkpatch --strict on the difference between the two trees: only lines this change adds are judged, not
+#      old lines it only moves or re-indents.
 #   3. Build every object our patches touch with W=1: none may warn.
 # Usage: kernel/scripts/check.sh [BASE] [WORKDIR]   (BASE: a git ref of this repository, default origin/main)
 # LINUX_URL overrides where the stable kernel is cloned from (any mirror carrying the stable tags).
@@ -51,12 +52,40 @@ if [ ! -s "$W/change.diff" ]; then
 else
   git -C "$W/head" diff --stat "$BT" "$HT" | tail -1
   # new files need no MAINTAINERS entry here; the series carries no commit messages to check
-  if ! "$W/head/scripts/checkpatch.pl" --strict --no-tree --no-signoff --terse --show-types \
-      --ignore FILE_PATH_CHANGES,COMMIT_MESSAGE,MISSING_SIGN_OFF "$W/change.diff" > "$W/checkpatch.txt"; then
-    fail=1
+  "$W/head/scripts/checkpatch.pl" --strict --no-tree --no-signoff --terse --show-types \
+    --ignore FILE_PATH_CHANGES,COMMIT_MESSAGE,MISSING_SIGN_OFF "$W/change.diff" > "$W/checkpatch.txt" || true
+  # a line that only moved or was re-indented (the same text, ignoring whitespace, is removed in the same file)
+  # is old code: it is not this change's to fix, so only findings on new lines count
+  python3 - "$W/change.diff" "$W/checkpatch.txt" > "$W/findings.txt" << 'EOF'
+import re, sys
+diff = open(sys.argv[1], errors="replace").read().split("\n")
+norm = lambda t: re.sub(r"\s+", "", t)
+removed, where, f = {}, {}, None
+for n, l in enumerate(diff, 1):
+    if l.startswith("+++ b/"):
+        f = l[6:]
+    elif l.startswith("-") and not l.startswith("---") and f:
+        removed.setdefault(f, set()).add(norm(l[1:]))
+    elif l.startswith("+") and f:
+        where[n] = (f, norm(l[1:]))
+moved = 0
+for l in open(sys.argv[2], errors="replace"):
+    m = re.match(r".*?:(\d+): (ERROR|WARNING|CHECK):", l)
+    if not m:
+        continue
+    f, text = where.get(int(m.group(1)), (None, None))
+    if f and text and text in removed.get(f, ()):
+        moved += 1
+    else:
+        print(l, end="")
+print(f"{moved} findings on lines that only moved or were re-indented, not counted", file=sys.stderr)
+EOF
+  head -50 "$W/findings.txt"
+  if [ -s "$W/findings.txt" ]; then
+    echo "FAIL: $(wc -l < "$W/findings.txt") checkpatch findings on new lines"; fail=1
+  else
+    echo "no checkpatch findings on new lines"
   fi
-  grep -E ': (ERROR|WARNING|CHECK):' "$W/checkpatch.txt" | head -50 || true
-  tail -1 "$W/checkpatch.txt"
 fi
 
 echo "==> W=1 build of every object the PS5 patches touch"

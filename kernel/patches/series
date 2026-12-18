@@ -39,3 +39,8 @@
 30-salina/ps5-oberon-ariel-lpm.patch               # Ariel USB3 link power management
 30-salina/ps5-mts-vlan-rx.patch                    # Ethernet 802.1Q receive (upstream #84)
 20-platform/ps5-viola-cpu-name.patch               # PS5 Pro CPU name (upstream #68)
+20-platform/ps5-platform-style.patch               # kernel coding style, no code change
+30-salina/ps5-salina-style.patch                   # xHCI helper reformatted, SPCIE whitespace, no code change
+40-mp1/ps5-mp1-style.patch                         # kernel coding style, no code change
+40-mp1/ps5-remove-devfreq-gpufreq.patch            # rmux's unused devfreq GPU clock driver
+60-display/ps5-hdmi-style.patch                    # kernel coding style, no code change

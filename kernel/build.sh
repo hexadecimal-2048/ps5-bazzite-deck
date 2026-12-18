@@ -77,7 +77,6 @@ cfg CONFIG_MODULE_ALLOW_BTF_MISMATCH=y
 cfg CONFIG_RTC_HCTOSYS=y                # the system time from the console's clock at boot (patches/ps5-rtc.patch)
 cfg 'CONFIG_RTC_HCTOSYS_DEVICE="rtc0"'
 cfg CONFIG_MT7921E=m
-cfg '# CONFIG_PS5_GPUFREQ is not set'   # rmux's GPU clock driver: replaced by upstream's governor (drivers/ps5/gpufreq.c)
 cfg CONFIG_NF_CONNTRACK_NETBIOS_NS=m    # firewalld's samba-client service
 for o in LOGITECH_FF LOGIRUMBLEPAD2_FF LOGIG940_FF LOGIWHEELS_FF; do cfg "CONFIG_$o=y"; done   # wheel force feedback
 # what Bazzite's out-of-tree drivers link against (image/kmods): ACPI EC and battery hooks (System76, AYANEO), and
