@@ -39,10 +39,10 @@ index c1efd5b0d..678607122 100644
  obj-y				+= bus_numa.o
 diff --git a/arch/x86/pci/ps5.c b/arch/x86/pci/ps5.c
 new file mode 100644
-index 000000000..af9f9a830
+index 000000000..6e7bca46a
 --- /dev/null
 +++ b/arch/x86/pci/ps5.c
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,107 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PS5 PCIe policy (DEC-PCIE): settings the console needs, set on purpose
@@ -86,8 +86,10 @@ index 000000000..af9f9a830
 +
 +static int __init ps5_pcie_aspm_init(void)
 +{
-+	if (ps5_pcie_policy_on())
-+		pcie_no_aspm();
++	if (!ps5_pcie_policy_on())
++		return 0;
++	pcie_no_aspm();
++	pr_info("PS5: PCIe ASPM kept as firmware set it\n");
 +	return 0;
 +}
 +arch_initcall(ps5_pcie_aspm_init);
@@ -97,6 +99,7 @@ index 000000000..af9f9a830
 +	if (!ps5_pcie_policy_on() || pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT)
 +		return;
 +	port->dev_flags |= PCI_DEV_FLAGS_NO_BUS_RESET;
++	pci_info(port, "PS5: no secondary bus reset\n");
 +}
 +DECLARE_PCI_FIXUP_CLASS_HEADER(PCI_VENDOR_ID_AMD, PCI_ANY_ID, PCI_CLASS_BRIDGE_PCI, 8,
 +			       ps5_pcie_root_port);
