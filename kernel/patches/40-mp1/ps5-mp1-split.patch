@@ -5883,10 +5883,10 @@ index 000000000..11cf58817
 +EXPORT_SYMBOL_GPL(ps5_mp1_read_gfxclk_cached);
 diff --git a/drivers/ps5/mp1/transport.c b/drivers/ps5/mp1/transport.c
 new file mode 100644
-index 000000000..5bc1ddf9c
+index 000000000..7392e5324
 --- /dev/null
 +++ b/drivers/ps5/mp1/transport.c
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,550 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MP1 transport: SMN access, the main mailbox (C2PMSG_66 message, 82
@@ -5896,9 +5896,12 @@ index 000000000..5bc1ddf9c
 + *
 + * Every transaction is counted by class. Earlier per-core work hammered MP1
 + * into microstutter (27,015 RequestCorePstate in one session, 0.89 ms each;
-+ * WA-037's 275 requests a second at idle), so the transport keeps a budget:
-+ * GPU requests are never refused and use it first, and the clock owner asks
-+ * mp1_budget_admit_locked() before a discretionary CPU request.
++ * WA-037's 275 requests a second at idle), so the transport keeps a budget
++ * on clock traffic (CPU and GPU classes): GPU requests are never refused and
++ * use it first, and the clock owner asks mp1_budget_admit_locked() before a
++ * discretionary CPU request. Platform setup (the BAPM burst of about 300
++ * messages at init and resume), telemetry and diagnostics are counted but
++ * never spend the budget, so they cannot hold back the first clock requests.
 + */
 +
 +#define pr_fmt(fmt) "mp1: " fmt
@@ -6043,11 +6046,11 @@ index 000000000..5bc1ddf9c
 +}
 +
 +/*
-+ * Mailbox budget in transactions per second, over a sliding second of ten
-+ * 100 ms slots. GameOS's own rate is not measured yet; the default sits well
-+ * above what today's governors can send (schedutil at its 50 ms limit, the
-+ * oberon governor at 100 ms samples, about 40 a second at most) and below
-+ * WA-037's storm.
++ * Mailbox budget in clock transactions (CPU and GPU classes) per second,
++ * over a sliding second of ten 100 ms slots. GameOS's own rate is not
++ * measured yet; the default sits well above what today's governors can send
++ * (schedutil at its 50 ms limit, the oberon governor at 100 ms samples, about
++ * 40 a second at most) and below WA-037's storm.
 + */
 +#define MP1_BUDGET_SLOT_MS	100
 +#define MP1_BUDGET_SLOTS	10
@@ -6055,7 +6058,7 @@ index 000000000..5bc1ddf9c
 +static unsigned int mbox_budget = 200;
 +module_param(mbox_budget, uint, 0644);
 +MODULE_PARM_DESC(mbox_budget,
-+		 "MP1 transactions a second before discretionary CPU clock requests wait (0 = no limit, default 200)");
++		 "MP1 clock transactions a second before discretionary CPU clock requests wait (0 = no limit, default 200)");
 +
 +/* Always on, under mp1_mbox_mutex. */
 +struct mp1_class_stat {
@@ -6065,20 +6068,27 @@ index 000000000..5bc1ddf9c
 +static struct {
 +	struct mp1_class_stat class[MP1_CLASSES];
 +	u64 slot[MP1_BUDGET_SLOTS];
-+	u32 count[MP1_BUDGET_SLOTS];
++	u32 count[MP1_BUDGET_SLOTS];	/* all transactions */
++	u32 clock[MP1_BUDGET_SLOTS];	/* CPU and GPU classes: the budget */
 +	u32 peak;		/* most transactions in any second */
++	u32 clock_peak;		/* most clock transactions in any second */
 +	u64 refused;		/* CPU requests the budget held back */
 +} mp1_load;
 +
-+static u32 mp1_load_second_locked(u64 now_slot)
++static u32 mp1_load_second_locked(const u32 *count, u64 now_slot)
 +{
 +	u32 sum = 0;
 +	int i;
 +
 +	for (i = 0; i < MP1_BUDGET_SLOTS; i++)
 +		if (mp1_load.slot[i] + MP1_BUDGET_SLOTS > now_slot)
-+			sum += mp1_load.count[i];
++			sum += count[i];
 +	return sum;
++}
++
++static bool mp1_class_is_clock(enum mp1_class class)
++{
++	return class == MP1_CLASS_CPU || class == MP1_CLASS_GPU;
 +}
 +
 +static u64 mp1_load_slot(void)
@@ -6108,22 +6118,30 @@ index 000000000..5bc1ddf9c
 +	if (mp1_load.slot[i] != now_slot) {
 +		mp1_load.slot[i] = now_slot;
 +		mp1_load.count[i] = 0;
++		mp1_load.clock[i] = 0;
 +	}
 +	mp1_load.count[i]++;
-+	mp1_load.peak = max(mp1_load.peak, mp1_load_second_locked(now_slot));
++	mp1_load.peak = max(mp1_load.peak,
++			    mp1_load_second_locked(mp1_load.count, now_slot));
++	if (!mp1_class_is_clock(class))
++		return;
++	mp1_load.clock[i]++;
++	mp1_load.clock_peak = max(mp1_load.clock_peak,
++				  mp1_load_second_locked(mp1_load.clock, now_slot));
 +}
 +
 +/*
-+ * Ask before a discretionary CPU clock request: false when the last second
-+ * already used the budget. Never ask before a release of Universal Mode or
-+ * a fallback to HOST: those always go.
++ * Ask before a discretionary CPU clock request: false when the clock
++ * transactions of the last second already used the budget. Never ask before
++ * a release of Universal Mode or a fallback to HOST: those always go.
 + */
 +bool mp1_budget_admit_locked(void)
 +{
 +	unsigned int budget = READ_ONCE(mbox_budget);
 +
 +	lockdep_assert_held(&mp1_mbox_mutex);
-+	if (!budget || mp1_load_second_locked(mp1_load_slot()) < budget)
++	if (!budget ||
++	    mp1_load_second_locked(mp1_load.clock, mp1_load_slot()) < budget)
 +		return true;
 +	mp1_load.refused++;
 +	return false;
@@ -6368,12 +6386,18 @@ index 000000000..5bc1ddf9c
 +/* The always-on load view: per class, the last second, the peak, the budget. */
 +static int mp1_load_show(struct seq_file *m, void *unused)
 +{
++	u64 now_slot;
 +	int class;
 +
 +	guard(mutex)(&mp1_mbox_mutex);
-+	seq_printf(m, "budget_per_s %u\nlast_s %u\npeak_per_s %u\ncpu_refused %llu\n",
-+		   READ_ONCE(mbox_budget), mp1_load_second_locked(mp1_load_slot()),
-+		   mp1_load.peak, mp1_load.refused);
++	now_slot = mp1_load_slot();
++	seq_printf(m, "budget_per_s %u\nlast_s %u\npeak_per_s %u\n",
++		   READ_ONCE(mbox_budget),
++		   mp1_load_second_locked(mp1_load.count, now_slot),
++		   mp1_load.peak);
++	seq_printf(m, "clock_last_s %u\nclock_peak_per_s %u\ncpu_refused %llu\n",
++		   mp1_load_second_locked(mp1_load.clock, now_slot),
++		   mp1_load.clock_peak, mp1_load.refused);
 +	seq_puts(m, "class issued errors busy_ns busy_max_ns\n");
 +	for (class = 0; class < MP1_CLASSES; class++) {
 +		const struct mp1_class_stat *s = &mp1_load.class[class];
