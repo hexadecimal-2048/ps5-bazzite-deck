@@ -1,0 +1,377 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 02:30:30 +0000
+Subject: [PATCH] PS5: translated device DMA trial (ps5.dma_translate=)
+
+GameOS gives each Salina function and the Wi-Fi module its own IOMMU
+domain and relocates their DMA into a low IOVA window from 256 MiB up
+(G1b). Linux keeps every device on an identity domain, so the 32-bit
+Salina functions and the IW620 bounce through SWIOTLB.
+
+ps5.dma_translate=sata,usb,wifi,gbe (or all, none) gives the named
+functions a DMA API (translating) domain the same way. Default none:
+without the option nothing changes. The GPU, NVMe and APU USB stay
+identity.
+
+Three pieces make that work:
+- Host bridge windows: the DSDT declares none, so the root bus had all
+  of iomem_resource and dma-iommu reserved every IOVA as PCI MMIO. The
+  root ports' firmware-programmed windows are read with early config
+  access, the way amd_bus and broadcom_bus describe their bridges.
+- One IOMMU group per translated function: Salina's functions have no
+  ACS capability and shared a group. A translated function is isolated
+  with the multifunction-endpoint ACS quirk; its IOVAs lie below every
+  MMIO range, so it cannot address a peer.
+- The IOVA window: translated functions reserve IOVAs below 0x10000000
+  and from 0x80000000 to 4 GiB (the 32-bit MMIO hole), so they get
+  addresses only inside 0x10000000-0x7fffffff.
+---
+ arch/x86/pci/Makefile          |  1 +
+ arch/x86/pci/ps5_bus.c         | 83 +++++++++++++++++++++++++++++++
+ arch/x86/platform/ps5/Makefile |  2 +-
+ arch/x86/platform/ps5/dma.c    | 91 ++++++++++++++++++++++++++++++++++
+ drivers/iommu/amd/iommu.c      | 25 ++++++++++
+ drivers/pci/quirks.c           | 19 +++++++
+ include/linux/ps5/dma.h        | 27 ++++++++++
+ 7 files changed, 247 insertions(+), 1 deletion(-)
+ create mode 100644 arch/x86/pci/ps5_bus.c
+ create mode 100644 arch/x86/platform/ps5/dma.c
+
+diff --git a/arch/x86/pci/Makefile b/arch/x86/pci/Makefile
+index c1efd5b0d..d8d6021ab 100644
+--- a/arch/x86/pci/Makefile
++++ b/arch/x86/pci/Makefile
+@@ -23,3 +23,4 @@ obj-$(CONFIG_AMD_NB)		+= amd_bus.o
+ obj-$(CONFIG_PCI_CNB20LE_QUIRK)	+= broadcom_bus.o
+ 
+ ccflags-$(CONFIG_PCI_DEBUG)	+= -DDEBUG
++obj-$(CONFIG_X86_PS5)		+= ps5_bus.o
+diff --git a/arch/x86/pci/ps5_bus.c b/arch/x86/pci/ps5_bus.c
+new file mode 100644
+index 000000000..e73e542e9
+--- /dev/null
++++ b/arch/x86/pci/ps5_bus.c
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 host bridge windows.
++ *
++ * The PS5 DSDT's PCI0._CRS declares no memory windows, so without this
++ * Linux gives the root bus all of iomem_resource. That works for BARs but
++ * tells the DMA API that every address up to the physical address limit is
++ * PCI MMIO: dma-iommu reserves the host bridge windows from IOVA space, so
++ * a translating domain would have no IOVAs left at all.
++ *
++ * The windows the root ports forward are the ones firmware programmed into
++ * their bridge registers, read here with early config access before bus 0
++ * is scanned, the way amd_bus and broadcom_bus describe their bridges. I/O
++ * space stays whole. Only used when translated device DMA is requested
++ * (ps5.dma_translate=), so the default boot keeps the old resources.
++ */
++
++#include <linux/init.h>
++#include <linux/pci.h>
++#include <linux/ps5/dma.h>
++#include <linux/ps5/model.h>
++#include <asm/pci-direct.h>
++
++#include "bus_numa.h"
++
++static void __init ps5_bus_add_bridge(struct pci_root_info *info, u8 slot, u8 func)
++{
++	u32 mem, pref, pref_hi, pref_lim_hi;
++	u64 start, end;
++
++	mem = read_pci_config(0, slot, func, PCI_MEMORY_BASE);
++	start = (u64)(mem & 0xfff0) << 16;
++	end = ((u64)(mem & 0xfff00000)) | 0xfffff;
++	if (start < end)
++		update_res(info, start, end, IORESOURCE_MEM, 0);
++
++	pref = read_pci_config(0, slot, func, PCI_PREF_MEMORY_BASE);
++	pref_hi = read_pci_config(0, slot, func, PCI_PREF_BASE_UPPER32);
++	pref_lim_hi = read_pci_config(0, slot, func, PCI_PREF_LIMIT_UPPER32);
++	start = (u64)(pref & 0xfff0) << 16;
++	end = ((u64)(pref & 0xfff00000)) | 0xfffff;
++	if ((pref & PCI_PREF_RANGE_TYPE_MASK) == PCI_PREF_RANGE_TYPE_64) {
++		start |= (u64)pref_hi << 32;
++		end |= (u64)pref_lim_hi << 32;
++	}
++	if (start < end)
++		update_res(info, start, end, IORESOURCE_MEM | IORESOURCE_PREFETCH, 0);
++}
++
++static int __init ps5_bus_init(void)
++{
++	struct pci_root_info *info;
++	struct pci_root_res *root_res;
++	unsigned int slot, func;
++	u32 id;
++	u8 hdr;
++
++	if (!ps5_is_ps5() || !ps5_dma_translate_requested() || !early_pci_allowed())
++		return 0;
++
++	info = alloc_pci_root_info(0, 0xff, 0, 0);
++	if (!info)
++		return 0;
++
++	update_res(info, 0, 0xffff, IORESOURCE_IO, 0);
++	for (slot = 0; slot < 32; slot++) {
++		for (func = 0; func < 8; func++) {
++			id = read_pci_config(0, slot, func, PCI_VENDOR_ID);
++			if (id == 0xffffffff || !(id & 0xffff))
++				continue;
++			hdr = read_pci_config_byte(0, slot, func, PCI_HEADER_TYPE);
++			if ((hdr & PCI_HEADER_TYPE_MASK) == PCI_HEADER_TYPE_BRIDGE)
++				ps5_bus_add_bridge(info, slot, func);
++			if (!func && !(hdr & PCI_HEADER_TYPE_MFD))
++				break;
++		}
++	}
++
++	list_for_each_entry(root_res, &info->resources, list)
++		pr_info("PS5 host bridge window %pR\n", &root_res->res);
++	return 0;
++}
++postcore_initcall(ps5_bus_init);
+diff --git a/arch/x86/platform/ps5/Makefile b/arch/x86/platform/ps5/Makefile
+index 98c3e420c..6323a784f 100644
+--- a/arch/x86/platform/ps5/Makefile
++++ b/arch/x86/platform/ps5/Makefile
+@@ -1 +1 @@
+-obj-$(CONFIG_X86_PS5) += identity.o ps5.o tmr.o
++obj-$(CONFIG_X86_PS5) += dma.o identity.o ps5.o tmr.o
+diff --git a/arch/x86/platform/ps5/dma.c b/arch/x86/platform/ps5/dma.c
+new file mode 100644
+index 000000000..35f794162
+--- /dev/null
++++ b/arch/x86/platform/ps5/dma.c
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PS5 translated device DMA (WP-IOH): which functions get a translating
++ * IOMMU domain. See <linux/ps5/dma.h>.
++ *
++ *   ps5.dma_translate=sata,usb,wifi,gbe | all | none
++ *
++ * Default none (trial): every device keeps its identity domain.
++ */
++
++#include <linux/init.h>
++#include <linux/pci.h>
++#include <linux/printk.h>
++#include <linux/ps5/dma.h>
++#include <linux/ps5/ids.h>
++#include <linux/ps5/model.h>
++#include <linux/string.h>
++
++static unsigned int ps5_dma_translate __ro_after_init;
++
++static const struct {
++	const char *name;
++	unsigned int mask;
++} ps5_dma_names[] = {
++	{ "sata", PS5_DMA_SATA },
++	{ "usb", PS5_DMA_USB },
++	{ "wifi", PS5_DMA_WIFI },
++	{ "gbe", PS5_DMA_GBE },
++	{ "all", PS5_DMA_ALL },
++	{ "none", 0 },
++};
++
++static int __init ps5_dma_translate_setup(char *str)
++{
++	unsigned int mask = 0;
++	char *tok;
++	int i;
++
++	if (!str)
++		return -EINVAL;
++
++	while ((tok = strsep(&str, ",")) != NULL) {
++		for (i = 0; i < ARRAY_SIZE(ps5_dma_names); i++)
++			if (!strcmp(tok, ps5_dma_names[i].name))
++				break;
++		if (i == ARRAY_SIZE(ps5_dma_names)) {
++			pr_warn("PS5 DMA: unknown ps5.dma_translate entry '%s'\n", tok);
++			continue;
++		}
++		mask = ps5_dma_names[i].mask ? mask | ps5_dma_names[i].mask : 0;
++	}
++	ps5_dma_translate = mask;
++	if (mask)
++		pr_info("PS5 DMA: translated domains requested (mask %#x), IOVAs %#llx-%#llx\n",
++			mask, PS5_DMA_IOVA_BASE, PS5_DMA_IOVA_END - 1);
++	return 0;
++}
++early_param("ps5.dma_translate", ps5_dma_translate_setup);
++
++bool ps5_dma_translate_requested(void)
++{
++	return ps5_dma_translate && ps5_is_ps5();
++}
++
++static unsigned int ps5_dma_function(struct pci_dev *pdev)
++{
++	if (pdev->vendor == PCI_VENDOR_ID_SONY) {
++		switch (pdev->device) {
++		case PCI_DEVICE_ID_SONY_PS5_AHCI_A:
++		case PCI_DEVICE_ID_SONY_PS5_AHCI_B:
++			return PS5_DMA_SATA;
++		case PCI_DEVICE_ID_SONY_PS5_XHCI:
++			return PS5_DMA_USB;
++		case PCI_DEVICE_ID_SONY_PS5_GBE:
++			return PS5_DMA_GBE;
++		}
++		return 0;
++	}
++	if (pdev->vendor == PS5_WLAN_VENDOR_MARVELL &&
++	    pdev->device == PS5_WLAN_DEVICE_IW620)
++		return PS5_DMA_WIFI;
++	return 0;
++}
++
++/* @dev gets a translating (DMA API) domain instead of identity. */
++bool ps5_dma_translated(struct device *dev)
++{
++	if (!ps5_dma_translate_requested() || !dev_is_pci(dev))
++		return false;
++	return ps5_dma_function(to_pci_dev(dev)) & ps5_dma_translate;
++}
+diff --git a/drivers/iommu/amd/iommu.c b/drivers/iommu/amd/iommu.c
+index b19496f8c..8145b63f3 100644
+--- a/drivers/iommu/amd/iommu.c
++++ b/drivers/iommu/amd/iommu.c
+@@ -31,6 +31,8 @@
+ #include <linux/irqdomain.h>
+ #include <linux/percpu.h>
+ #include <linux/cc_platform.h>
++#include <linux/ps5/dma.h>
++#include <linux/sizes.h>
+ #include <asm/irq_remapping.h>
+ #include <asm/io_apic.h>
+ #include <asm/apic.h>
+@@ -3136,6 +3138,25 @@ static void amd_iommu_get_resv_regions(struct device *dev,
+ 		return;
+ 	list_add_tail(&region->list, head);
+ 
++	/*
++	 * PS5 translated functions take 32-bit IOVAs from GameOS's window
++	 * only: not below it, and not in the MMIO hole above it.
++	 */
++	if (ps5_dma_translated(dev)) {
++		region = iommu_alloc_resv_region(0, PS5_DMA_IOVA_BASE, 0,
++						 IOMMU_RESV_RESERVED, GFP_KERNEL);
++		if (!region)
++			return;
++		list_add_tail(&region->list, head);
++
++		region = iommu_alloc_resv_region(PS5_DMA_IOVA_END,
++						 SZ_4G - PS5_DMA_IOVA_END, 0,
++						 IOMMU_RESV_RESERVED, GFP_KERNEL);
++		if (!region)
++			return;
++		list_add_tail(&region->list, head);
++	}
++
+ 	if (amd_iommu_ht_range_ignore())
+ 		return;
+ 
+@@ -3166,6 +3187,10 @@ static int amd_iommu_def_domain_type(struct device *dev)
+ 	if (dev_is_pci(dev) && to_pci_dev(dev)->untrusted)
+ 		return IOMMU_DOMAIN_DMA;
+ 
++	/* PS5: the functions GameOS relocates get a translating domain */
++	if (ps5_dma_translated(dev))
++		return IOMMU_DOMAIN_DMA;
++
+ 	/*
+ 	 * Do not identity map IOMMUv2 capable devices when:
+ 	 *  - memory encryption is active, because some of those devices
+diff --git a/drivers/pci/quirks.c b/drivers/pci/quirks.c
+index 50fcb6675..cb8990e1c 100644
+--- a/drivers/pci/quirks.c
++++ b/drivers/pci/quirks.c
+@@ -35,6 +35,8 @@
+ #include <linux/sizes.h>
+ #include <linux/suspend.h>
+ #include <linux/switchtec.h>
++#include <linux/ps5/dma.h>
++#include <linux/ps5/ids.h>
+ #include "pci.h"
+ 
+ static bool pcie_lbms_seen(struct pci_dev *dev, u16 lnksta)
+@@ -5051,6 +5053,21 @@ static int pci_quirk_mf_endpoint_acs(struct pci_dev *dev, u16 acs_flags)
+ 		PCI_ACS_CR | PCI_ACS_UF | PCI_ACS_DT);
+ }
+ 
++/*
++ * PS5 Salina functions and the Wi-Fi module beside them have no ACS
++ * capability, so they share one IOMMU group. GameOS gives each its own
++ * domain (G1b). A function picked for translated DMA is isolated the same
++ * way: its IOVA window lies below every MMIO range, so nothing it is
++ * handed can address a peer function. The others keep the shared group.
++ */
++static int pci_quirk_ps5_acs(struct pci_dev *dev, u16 acs_flags)
++{
++	if (!ps5_dma_translated(&dev->dev))
++		return -ENOTTY;
++
++	return pci_quirk_mf_endpoint_acs(dev, acs_flags);
++}
++
+ static int pci_quirk_rciep_acs(struct pci_dev *dev, u16 acs_flags)
+ {
+ 	/*
+@@ -5125,6 +5142,8 @@ static const struct pci_dev_acs_enabled {
+ 	{ PCI_VENDOR_ID_ATI, 0x4399, pci_quirk_amd_sb_acs },
+ 	{ PCI_VENDOR_ID_AMD, 0x780f, pci_quirk_amd_sb_acs },
+ 	{ PCI_VENDOR_ID_AMD, 0x7809, pci_quirk_amd_sb_acs },
++	{ PCI_VENDOR_ID_SONY, PCI_ANY_ID, pci_quirk_ps5_acs },
++	{ PS5_WLAN_VENDOR_MARVELL, PS5_WLAN_DEVICE_IW620, pci_quirk_ps5_acs },
+ 	{ PCI_VENDOR_ID_SOLARFLARE, 0x0903, pci_quirk_mf_endpoint_acs },
+ 	{ PCI_VENDOR_ID_SOLARFLARE, 0x0923, pci_quirk_mf_endpoint_acs },
+ 	{ PCI_VENDOR_ID_SOLARFLARE, 0x0A03, pci_quirk_mf_endpoint_acs },
+diff --git a/include/linux/ps5/dma.h b/include/linux/ps5/dma.h
+index a3f304293..a0cf42f4e 100644
+--- a/include/linux/ps5/dma.h
++++ b/include/linux/ps5/dma.h
+@@ -9,6 +9,7 @@
+ #ifndef _LINUX_PS5_DMA_H
+ #define _LINUX_PS5_DMA_H
+ 
++#include <linux/bits.h>
+ #include <linux/device.h>
+ #include <linux/iommu.h>
+ 
+@@ -27,4 +28,30 @@ static inline bool ps5_dma_direct(struct device *dev)
+ 	return !domain || domain->type == IOMMU_DOMAIN_IDENTITY;
+ }
+ 
++/*
++ * Translated device DMA (WP-IOH). GameOS gives each Salina function and
++ * the Wi-Fi module its own IOMMU domain and relocates their DMA into a low
++ * IOVA window from 256 MiB up (G1b, fw 13.60). ps5.dma_translate= picks
++ * the functions that get a DMA API (translating) domain the same way; the
++ * GPU, NVMe and APU USB stay identity. The window ends where the 32-bit
++ * MMIO hole starts (CFI-1002A E820 and bridge windows): nothing a
++ * translated device is handed can alias a register range.
++ */
++#define PS5_DMA_IOVA_BASE	0x10000000ULL
++#define PS5_DMA_IOVA_END	0x80000000ULL	/* exclusive */
++
++#define PS5_DMA_SATA		BIT(0)	/* Salina AHCI 9105/9106 */
++#define PS5_DMA_USB		BIT(1)	/* Salina xHCI 9108 (Bluetooth) */
++#define PS5_DMA_WIFI		BIT(2)	/* IW620 40:00.7 */
++#define PS5_DMA_GBE		BIT(3)	/* Salina Ethernet 9104 */
++#define PS5_DMA_ALL		(PS5_DMA_SATA | PS5_DMA_USB | PS5_DMA_WIFI | PS5_DMA_GBE)
++
++#if IS_ENABLED(CONFIG_X86_PS5)
++bool ps5_dma_translate_requested(void);
++bool ps5_dma_translated(struct device *dev);
++#else
++static inline bool ps5_dma_translate_requested(void) { return false; }
++static inline bool ps5_dma_translated(struct device *dev) { return false; }
++#endif
++
+ #endif /* _LINUX_PS5_DMA_H */
