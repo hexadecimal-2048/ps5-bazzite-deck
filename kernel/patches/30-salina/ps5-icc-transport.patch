@@ -1,39 +1,26 @@
 From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 08:36:43 +0000
 Subject: [PATCH] ps5: ICC transport: reply matching, lost interrupt check,
- history
+ mailbox recovery
 
-A reply now reaches a request only if it answers it: service, command
-and transaction ID, as GameOS matches (F-041); the slot for it opens
-before the EMC can see the request. The reply to a request that timed
-out, or one that answers nothing open, is counted and dropped instead of
-being taken by the next request.
+Match each reply to the request on (service, command | 0x4000, id); a
+late, unmatched or orphaned reply is counted and dropped instead of
+being taken as the answer to the next request. While waiting, check the
+interrupt status every 100 ms so a lost interrupt does not turn into a
+timeout. Notifications are queued in the inbound buffer, the work is
+always scheduled and holds the queue while the device sleeps.
 
-While waiting, the doorbell status is checked every 100 ms: an edge
-interrupt that was lost leaves it set and no other comes, so every later
-request would wait the full 12 s. A message found there is handled as the
-interrupt would. One lock now serializes the mailbox reader (interrupt,
-shutdown poll, this check), and each inbound message is copied out of
-the mailbox once, with memcpy_fromio, before it is handed back.
+Follow the GameOS mailbox contract: refuse to send while the mailbox is
+not free (SOW clear, SOR set), and after a busy mailbox, a timeout or a
+broken reply ring the reset doorbell (0x80), wait up to 5 s for status
+bit 6 and send again, up to 3 sends in all. spcie.icc_recovery=0 turns
+the recovery off.
 
-A timeout logs "EMC did not reply" with the request and the interrupt
-status, then the last 32 events, the history GameOS dumps in the same
-case. /sys/kernel/debug/ps5_icc/stats counts events by kind and non-zero
-reply results by service; /sys/kernel/debug/ps5_icc/history lists the
-last 32.
-
-Notifications: the work is always scheduled and holds the queue itself
-while the system sleeps; sleep entry waits for a client handler still
-running. A full queue counts what it drops. The queue entry is the
-inbound buffer itself, no longer a 2 KiB copy on the interrupt stack.
-
-The lost-interrupt check and the always-scheduled notification work
-follow ps5-linux/ps5-linux-patches #96 (faffc7a). KUnit covers reply
-matching, late and stray replies, the result word, the history and the
-notification hold.
+Keep a 32-entry history of sends, replies and errors, dump it on a
+timeout, and show counters and history in debugfs ps5_icc/.
 
 diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
-index 4d047ca52..35119ed88 100644
+index 4d047ca52..238e253c0 100644
 --- a/drivers/ps5/spcie.c
 +++ b/drivers/ps5/spcie.c
 @@ -11,6 +11,7 @@
@@ -54,18 +41,24 @@ index 4d047ca52..35119ed88 100644
  
  #define SPCIE_SUBFUNC_ICC	12
  #define NUM_IRQS		16
-@@ -48,7 +49,9 @@
+@@ -47,8 +48,14 @@
+ 
  #define ICC_SEND		0x01
  #define ICC_ACK			0x02
- 
+-
 -#define ICC_TIMEOUT_MSECS	12000
++/* GameOS's mailbox reset (G-ICC1): doorbell 0x80, answered by status bit 6 within 5 s. */
++#define ICC_DOORBELL_RESET	0x80
++#define ICC_INTR_RESET_DONE	0x40
++#define ICC_RESET_TIMEOUT_MS	5000
++
 +#define ICC_TIMEOUT_MSECS	ICC_REPLY_TIMEOUT_MS
 +/* A doorbell status still set after this long lost its interrupt. */
 +#define ICC_LOST_IRQ_MSECS	100
  #define ICC_POLL_LOCK_MSECS	2000
  
  #define ICC_BUZZER_SHORT	1
-@@ -62,6 +65,59 @@ struct icc_notification {
+@@ -62,6 +69,65 @@ struct icc_notification {
  
  struct spcie_dev;
  
@@ -82,6 +75,9 @@ index 4d047ca52..35119ed88 100644
 +	ICC_REC_DROPPED,	/* a notification lost to a full queue */
 +	ICC_REC_UNHANDLED,	/* a notification no client takes */
 +	ICC_REC_INVALID,	/* an inbound message with a bad length or type */
++	ICC_REC_BUSY,		/* the mailbox still held the last request */
++	ICC_REC_RESET,		/* a mailbox reset after busy, timeout or a broken reply */
++	ICC_REC_NOT_RECOVERED,	/* the EMC did not answer the reset */
 +	ICC_REC_KINDS,
 +};
 +
@@ -97,6 +93,9 @@ index 4d047ca52..35119ed88 100644
 +	[ICC_REC_DROPPED]	= "dropped",
 +	[ICC_REC_UNHANDLED]	= "unhandled",
 +	[ICC_REC_INVALID]	= "invalid",
++	[ICC_REC_BUSY]		= "busy",
++	[ICC_REC_RESET]		= "reset",
++	[ICC_REC_NOT_RECOVERED]	= "not_recovered",
 +};
 +
 +/* One history entry: GameOS keeps (trID, message, result, uptime) for its timeout dump (F-041). */
@@ -125,7 +124,7 @@ index 4d047ca52..35119ed88 100644
  /* The ICC transport: one per SPCIE device, reached through a client handle. */
  struct spcie_icc_dev {
  	struct pci_dev *pdev;
-@@ -70,19 +126,28 @@ struct spcie_icc_dev {
+@@ -70,19 +136,28 @@ struct spcie_icc_dev {
  	void __iomem *icc_doorbell_base;
  	void __iomem *icc_base;
  	u16 icc_send_xtn_id;
@@ -159,7 +158,19 @@ index 4d047ca52..35119ed88 100644
  	/* Serialize requests; @open admits them, @polled makes them poll (shutdown). */
  	struct mutex query_lock;
  	bool open;
-@@ -221,11 +286,72 @@ static u16 icc_checksum(struct icc_msg *msg)
+@@ -207,6 +282,11 @@ static bool wake_beep = true;
+ module_param(wake_beep, bool, 0644);
+ MODULE_PARM_DESC(wake_beep, "Beep when the system wakes up");
+ 
++static bool icc_recovery = true;
++module_param(icc_recovery, bool, 0644);
++MODULE_PARM_DESC(icc_recovery,
++		 "Reset the ICC mailbox and send again after a busy mailbox, a timeout or a broken reply, as GameOS (default on)");
++
+ static bool sleep_led = true;
+ module_param(sleep_led, bool, 0644);
+ MODULE_PARM_DESC(sleep_led, "Orange indicator while the system sleeps");
+@@ -221,11 +301,72 @@ static u16 icc_checksum(struct icc_msg *msg)
  	return checksum;
  }
  
@@ -170,7 +181,8 @@ index 4d047ca52..35119ed88 100644
 +	h->rec[h->count % ICC_HISTORY_SIZE] = *rec;
 +	h->count++;
 +}
-+
+ 
+-	msg = (struct icc_msg *)query;
 +/* The record @age steps before the newest (0 = newest), or NULL past the oldest kept. */
 +static const struct icc_record *icc_history_get(const struct icc_history *h, unsigned int age)
 +{
@@ -207,8 +219,7 @@ index 4d047ca52..35119ed88 100644
 +	icc_history_add(&icc_dev->history, &rec);
 +	spin_unlock_irqrestore(&icc_dev->history_lock, flags);
 +}
- 
--	msg = (struct icc_msg *)query;
++
 +static void icc_history_dump(struct spcie_icc_dev *icc_dev)
 +{
 +	const struct icc_record *rec;
@@ -235,7 +246,7 @@ index 4d047ca52..35119ed88 100644
  	if (msg->length < ICC_MSG_MIN_SIZE)
  		msg->length = ICC_MSG_MIN_SIZE;
  	msg->magic = ICC_MSG_MAGIC;
-@@ -233,6 +359,11 @@ static int icc_send(struct spcie_icc_dev *icc_dev, u8 *query)
+@@ -233,6 +374,11 @@ static int icc_send(struct spcie_icc_dev *icc_dev, u8 *query)
  	msg->id = icc_dev->icc_send_xtn_id++;
  	msg->checksum = 0;
  	msg->checksum = icc_checksum(msg);
@@ -247,7 +258,7 @@ index 4d047ca52..35119ed88 100644
  
  	writew(0, icc_dev->icc_base + ICC_REG_SOR);
  
-@@ -242,12 +373,39 @@ static int icc_send(struct spcie_icc_dev *icc_dev, u8 *query)
+@@ -242,12 +388,39 @@ static int icc_send(struct spcie_icc_dev *icc_dev, u8 *query)
  	writew(1, icc_dev->icc_base + ICC_REG_SOW);
  
  	writel(ICC_SEND, icc_dev->icc_doorbell_base + ICC_REG_DOORBELL);
@@ -289,21 +300,79 @@ index 4d047ca52..35119ed88 100644
  /* Poll for the reply in 1 ms steps; returns the milliseconds left. */
  static unsigned long icc_poll_reply(struct spcie_icc_dev *icc_dev,
  				    unsigned long left)
-@@ -286,10 +444,10 @@ static int icc_query_check(const u8 *query, size_t query_size, const u8 *reply,
+@@ -279,90 +452,159 @@ static int icc_query_check(const u8 *query, size_t query_size, const u8 *reply,
+ 	return 0;
+ }
+ 
++/* Free when the EMC has taken the last request: SOW back to 0, SOR set (GameOS checks this). */
++static bool icc_mailbox_free(struct spcie_icc_dev *icc_dev)
++{
++	return !readw(icc_dev->icc_base + ICC_REG_SOW) && readw(icc_dev->icc_base + ICC_REG_SOR);
++}
++
+ /*
+- * Power-off and reboot run after shutdown masked the interrupt, and
+- * emergency restart runs with IRQs off: poll for the reply there, and send
+- * anyway if the request lock stays taken for ICC_POLL_LOCK_MSECS.
++ * GameOS's mailbox recovery (G-ICC1): ring the reset doorbell and wait up to
++ * 5 s for the EMC to answer with interrupt status bit 6, then acknowledge
++ * it. Process context only.
   */
- static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply, size_t reply_size)
+-static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply, size_t reply_size)
++static void icc_mailbox_reset(struct spcie_icc_dev *icc_dev, const struct icc_msg *req)
  {
 -	struct icc_msg *msg;
-+	struct icc_msg *msg, *req = (struct icc_msg *)query;
- 	u16 checksum, expected, length;
- 	unsigned long flags;
+-	u16 checksum, expected, length;
+-	unsigned long flags;
 -	bool poll, locked = true;
-+	bool poll, locked = true, replied;
- 	int ret, i;
+-	int ret, i;
++	void __iomem *bell = icc_dev->icc_doorbell_base;
++	u32 status;
++	int ret;
  
- 	poll = irqs_disabled() || READ_ONCE(icc_dev->polled);
-@@ -305,30 +463,42 @@ static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply,
- 		goto out_unlock;
+-	poll = irqs_disabled() || READ_ONCE(icc_dev->polled);
+-	if (!poll) {
+-		mutex_lock(&icc_dev->query_lock);
+-	} else {
+-		for (i = 0; i < ICC_POLL_LOCK_MSECS && !mutex_trylock(&icc_dev->query_lock); i++)
+-			mdelay(1);
+-		locked = i < ICC_POLL_LOCK_MSECS;
++	icc_note(icc_dev, ICC_REC_RESET, req);
++	writel(ICC_DOORBELL_RESET, bell + ICC_REG_DOORBELL);
++	ret = readl_poll_timeout(bell + ICC_REG_INTR_STATUS, status, status & ICC_INTR_RESET_DONE,
++				 USEC_PER_MSEC, ICC_RESET_TIMEOUT_MS * USEC_PER_MSEC);
++	if (ret) {
++		icc_note(icc_dev, ICC_REC_NOT_RECOVERED, req);
++		dev_err(&icc_dev->pdev->dev, "ICC mailbox not recovered, interrupt status %#x\n",
++			status);
++		return;
+ 	}
+-	if (!icc_dev->open) {
+-		ret = -ENODEV;
+-		goto out_unlock;
++	writel(ICC_INTR_RESET_DONE, bell + ICC_REG_INTR_STATUS);
++	dev_warn(&icc_dev->pdev->dev, "ICC mailbox reset\n");
++}
++
++/*
++ * One send of the request and its reply, into icc_dev->reply. -EBUSY: the
++ * mailbox still held the last request, nothing was sent. -ETIMEDOUT,
++ * -EPROTO (length) and -EBADMSG (checksum) leave the reply unusable.
++ */
++static int icc_transact(struct spcie_icc_dev *icc_dev, struct icc_msg *req, bool poll,
++			u16 *length)
++{
++	struct icc_msg *msg = (struct icc_msg *)icc_dev->reply;
++	u16 checksum, expected;
++	unsigned long flags;
++	bool replied;
++
++	if (icc_recovery && !icc_mailbox_free(icc_dev)) {
++		icc_note(icc_dev, ICC_REC_BUSY, req);
++		dev_warn_ratelimited(&icc_dev->pdev->dev, "ICC mailbox busy: SOW %#x SOR %#x\n",
++				     readw(icc_dev->icc_base + ICC_REG_SOW),
++				     readw(icc_dev->icc_base + ICC_REG_SOR));
++		return -EBUSY;
  	}
  
 +	/* Open the slot for this request's reply before the EMC can see the request. */
@@ -317,22 +386,24 @@ index 4d047ca52..35119ed88 100644
 +	};
  	spin_unlock_irqrestore(&icc_dev->reply_lock, flags);
  
-+	icc_note(icc_dev, ICC_REC_SEND, req);
- 	icc_send(icc_dev, query);
+-	icc_send(icc_dev, query);
 -	icc_dev->reply_id = ((struct icc_msg *)query)->id;
++	icc_note(icc_dev, ICC_REC_SEND, req);
++	icc_send(icc_dev, (const u8 *)req);
  
  	if (poll)
 -		ret = icc_poll_reply(icc_dev, ICC_TIMEOUT_MSECS);
-+		replied = icc_poll_reply(icc_dev, ICC_TIMEOUT_MSECS);
++		icc_poll_reply(icc_dev, ICC_TIMEOUT_MSECS);
  	else
 -		ret = wait_event_timeout(icc_dev->wq, READ_ONCE(icc_dev->reply_ready),
 -					 msecs_to_jiffies(ICC_TIMEOUT_MSECS));
-+		replied = icc_wait_reply(icc_dev, req);
++		icc_wait_reply(icc_dev, req);
  
  	/* Close the slot; the query lock keeps the reply private. */
  	spin_lock_irqsave(&icc_dev->reply_lock, flags);
  	icc_dev->reply_pending = false;
- 	length = icc_dev->reply_length;
+-	length = icc_dev->reply_length;
++	*length = icc_dev->reply_length;
 +	replied = READ_ONCE(icc_dev->reply_ready);
 +	if (!replied)
 +		icc_dev->timed_out = icc_dev->expect;
@@ -342,6 +413,8 @@ index 4d047ca52..35119ed88 100644
 -	if (ret == 0) {
 -		dev_err(&icc_dev->pdev->dev, "timeout\n");
 -		icc_dev->reply_late = true;
+-		ret = -ETIMEDOUT;
+-		goto out_unlock;
 +	if (!replied) {
 +		icc_note(icc_dev, ICC_REC_TIMEOUT, req);
 +		dev_err(&icc_dev->pdev->dev,
@@ -349,22 +422,91 @@ index 4d047ca52..35119ed88 100644
 +			req->service_id, req->msg_type, req->id,
 +			readl(icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS));
 +		icc_history_dump(icc_dev);
- 		ret = -ETIMEDOUT;
- 		goto out_unlock;
- 	}
-@@ -340,11 +510,6 @@ static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply,
++		return -ETIMEDOUT;
  	}
  
- 	msg = (struct icc_msg *)icc_dev->reply;
+-	if (length < sizeof(*msg) || length > ICC_MSG_MAX_SIZE) {
+-		dev_err(&icc_dev->pdev->dev, "invalid ICC reply length: %u\n", length);
+-		ret = -EPROTO;
+-		goto out_unlock;
++	if (*length < sizeof(*msg) || *length > ICC_MSG_MAX_SIZE) {
++		dev_err(&icc_dev->pdev->dev, "invalid ICC reply length: %u\n", *length);
++		return -EPROTO;
+ 	}
+ 
+-	msg = (struct icc_msg *)icc_dev->reply;
 -	if (msg->length != length) {
 -		dev_err(&icc_dev->pdev->dev, "ICC reply length changed\n");
 -		ret = -EPROTO;
 -		goto out_unlock;
 -	}
++	/* Keep the successful-reply checksum cleared. */
  	expected = msg->checksum;
  	msg->checksum = 0;
  	checksum = icc_checksum(msg);
-@@ -645,7 +810,7 @@ static void icc_beep(struct spcie_icc_dev *icc_dev)
+ 	if (checksum != expected) {
+-		dev_err(&icc_dev->pdev->dev, "checksum mismatch\n");
+-		ret = -EINVAL;
++		dev_err(&icc_dev->pdev->dev, "ICC reply checksum mismatch: service %#x command %#x\n",
++			req->service_id, req->msg_type);
++		return -EBADMSG;
++	}
++	return 0;
++}
++
++/*
++ * Power-off and reboot run after shutdown masked the interrupt, and
++ * emergency restart runs with IRQs off: poll for the reply there, and send
++ * anyway if the request lock stays taken for ICC_POLL_LOCK_MSECS.
++ *
++ * A request that found the mailbox busy, timed out or got a broken reply
++ * is sent again after a mailbox reset, up to ICC_SEND_ATTEMPTS sends in
++ * all, as GameOS does (G-ICC1); not when polling, where the EMC may be
++ * powering the console off.
++ */
++static int spcie_icc_query(struct spcie_icc_dev *icc_dev, u8 *query, u8 *reply, size_t reply_size)
++{
++	struct icc_msg *req = (struct icc_msg *)query;
++	bool poll, locked = true;
++	int ret, i, attempt;
++	u16 length = 0;
++
++	poll = irqs_disabled() || READ_ONCE(icc_dev->polled);
++	if (!poll) {
++		mutex_lock(&icc_dev->query_lock);
++	} else {
++		for (i = 0; i < ICC_POLL_LOCK_MSECS && !mutex_trylock(&icc_dev->query_lock); i++)
++			mdelay(1);
++		locked = i < ICC_POLL_LOCK_MSECS;
++	}
++	if (!icc_dev->open) {
++		ret = -ENODEV;
+ 		goto out_unlock;
+ 	}
+ 
++	for (attempt = 1; ; attempt++) {
++		ret = icc_transact(icc_dev, req, poll, &length);
++		if (!ret || poll || !icc_recovery || attempt >= ICC_SEND_ATTEMPTS ||
++		    (ret != -EBUSY && ret != -ETIMEDOUT && ret != -EPROTO && ret != -EBADMSG))
++			break;
++		icc_mailbox_reset(icc_dev, req);
++	}
++	if (ret)
++		goto out_unlock;
++
+ 	if (length > reply_size) {
+ 		ret = -EMSGSIZE;
+ 		goto out_unlock;
+ 	}
+-
+-	/* Keep the successful-reply checksum cleared. */
+ 	memcpy(reply, icc_dev->reply, length);
+-
+-	ret = 0;
+ out_unlock:
+ 	if (locked)
+ 		mutex_unlock(&icc_dev->query_lock);
+@@ -645,7 +887,7 @@ static void icc_beep(struct spcie_icc_dev *icc_dev)
  		ret = spcie_icc_query(icc_dev, buf, buf, sizeof(buf));
  		if (ret)
  			continue;
@@ -373,7 +515,7 @@ index 4d047ca52..35119ed88 100644
  		if (!result)
  			return;
  	}
-@@ -693,7 +858,9 @@ static void icc_notification_work_func(struct work_struct *work)
+@@ -693,7 +935,9 @@ static void icc_notification_work_func(struct work_struct *work)
  	struct ps5_icc_client *cl;
  	bool handled;
  
@@ -384,7 +526,7 @@ index 4d047ca52..35119ed88 100644
  		handled = false;
  		mutex_lock(&icc_dev->client_lock);
  		list_for_each_entry(cl, &icc_dev->clients, node) {
-@@ -704,31 +871,35 @@ static void icc_notification_work_func(struct work_struct *work)
+@@ -704,31 +948,35 @@ static void icc_notification_work_func(struct work_struct *work)
  			}
  		}
  		mutex_unlock(&icc_dev->client_lock);
@@ -436,7 +578,7 @@ index 4d047ca52..35119ed88 100644
  }
  
  static bool icc_button_wakeup(struct spcie_icc_dev *icc_dev, struct icc_msg *msg)
-@@ -743,53 +914,75 @@ static bool icc_button_wakeup(struct spcie_icc_dev *icc_dev, struct icc_msg *msg
+@@ -743,55 +991,79 @@ static bool icc_button_wakeup(struct spcie_icc_dev *icc_dev, struct icc_msg *msg
  }
  
  /*
@@ -514,16 +656,16 @@ index 4d047ca52..35119ed88 100644
 +		memcpy_fromio(msg->data, src + sizeof(*msg),
 +			      min_t(u16, length, ICC_MSG_MAX_SIZE) - sizeof(*msg));
 +	return length;
-+}
-+
+ }
+ 
 +/* Hand the mailbox back to the EMC. */
 +static void icc_release_inbound(struct spcie_icc_dev *icc_dev)
 +{
 +	writew(0, icc_dev->icc_base + ICC_REG_EMW);
 +	writew(1, icc_dev->icc_base + ICC_REG_EMR);
 +	writel(ICC_ACK, icc_dev->icc_doorbell_base + ICC_REG_DOORBELL);
- }
- 
++}
++
 +/*
 + * The interrupt handler; the shutdown poll (irq < 0, interrupt masked) and
 + * the lost-interrupt check call it too, serialized by @inbound_lock.
@@ -539,9 +681,14 @@ index 4d047ca52..35119ed88 100644
  
 +	spin_lock_irqsave(&icc_dev->inbound_lock, flags);
  	while (1) {
- 		intr_status = readl(icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS);
+-		intr_status = readl(icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS);
++		/* Bit 6 answers a mailbox reset: icc_mailbox_reset() takes it. */
++		intr_status = readl(icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS) &
++			      (ICC_SEND | ICC_ACK);
  		/* Polled with the interrupt masked: EMW still shows a message. */
-@@ -802,43 +995,30 @@ static irqreturn_t icc_interrupt(int irq, void *dev)
+ 		if (!intr_status && irq < 0 && readw(icc_dev->icc_base + ICC_REG_EMW)) {
+ 			intr_status = ICC_SEND;
+@@ -802,43 +1074,30 @@ static irqreturn_t icc_interrupt(int irq, void *dev)
  
  		/* Ack the interrupt */
  		writel(intr_status, icc_dev->icc_doorbell_base + ICC_REG_INTR_STATUS);
@@ -605,7 +752,7 @@ index 4d047ca52..35119ed88 100644
  
  	return IRQ_HANDLED;
  }
-@@ -914,11 +1094,64 @@ struct ps5_icc_client *devm_ps5_icc_consumer(struct device *consumer)
+@@ -914,11 +1173,64 @@ struct ps5_icc_client *devm_ps5_icc_consumer(struct device *consumer)
  }
  EXPORT_SYMBOL_GPL(devm_ps5_icc_consumer);
  
@@ -670,7 +817,7 @@ index 4d047ca52..35119ed88 100644
  	/* Close admission before draining IRQs and work. */
  	mutex_lock(&icc_dev->query_lock);
  	icc_dev->open = false;
-@@ -944,7 +1177,9 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+@@ -944,7 +1256,9 @@ static int spcie_icc_init(struct spcie_dev *sdev)
  	icc_dev->sdev = sdev;
  
  	init_waitqueue_head(&icc_dev->wq);
@@ -680,7 +827,7 @@ index 4d047ca52..35119ed88 100644
  	mutex_init(&icc_dev->query_lock);
  	spin_lock_init(&icc_dev->fifo_lock);
  	INIT_WORK(&icc_dev->notification_work, icc_notification_work_func);
-@@ -982,14 +1217,14 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+@@ -982,14 +1296,14 @@ static int spcie_icc_init(struct spcie_dev *sdev)
  	/* Ack a message the controller sent before a kexec, it waits for that */
  	disable_irq(vector);
  	if (readw(icc_dev->icc_base + ICC_REG_EMW) &&
@@ -700,7 +847,7 @@ index 4d047ca52..35119ed88 100644
  	/* Bootstrap requests precede supplier publication. */
  	mutex_lock(&icc_dev->query_lock);
  	icc_dev->open = true;
-@@ -1630,6 +1865,8 @@ static void spcie_shutdown(struct pci_dev *pdev)
+@@ -1630,6 +1944,8 @@ static void spcie_shutdown(struct pci_dev *pdev)
  static void spcie_sleep_enter(struct spcie_icc_dev *icc_dev)
  {
  	WRITE_ONCE(icc_dev->suspended, true);
@@ -930,10 +1077,36 @@ index 1c90f7dc9..9089d7091 100644
  };
  
 diff --git a/include/linux/ps5/icc.h b/include/linux/ps5/icc.h
-index aa00c01b2..139561934 100644
+index aa00c01b2..6bb25989f 100644
 --- a/include/linux/ps5/icc.h
 +++ b/include/linux/ps5/icc.h
-@@ -226,6 +226,14 @@ static inline int ps5_icc_exchange(struct ps5_icc_client *cl, void *buf)
+@@ -31,15 +31,19 @@
+ 
+ /*
+  * Reply result: two bytes at message offset 0xc (data[0], data[1]), both 0
+- * on success (F-068). Transport contract on GameOS (F-041, F-042, F-066,
+- * F-067): 12 s reply wait, one retry of a send that returns EBUSY, up to 10
+- * notification handlers with a 30-entry deferred ring, a 32-entry message
+- * history, and inbound messages acknowledged by zeroing the mailbox header
+- * word (no reply message per notification).
++ * on success (F-068); GameOS callers treat anything else as a failure.
++ * Transport contract on GameOS (F-041, F-042, F-066, F-067, G-ICC1): the
++ * request is free to go when SOW is 0 and SOR is set, else EBUSY; a busy
++ * mailbox, a 12 s timeout or a broken reply is followed by a mailbox reset
++ * and another send, up to three sends; replies are matched on service,
++ * command and trID; up to 10 notification handlers with a 30-entry
++ * deferred ring; a 32-entry message history (dir/service, command, trID,
++ * result, uptime) dumped on every failure; inbound messages acknowledged by
++ * zeroing the mailbox header word (no reply message per notification).
+  */
+ #define ICC_MSG_RESULT_OFFSET		0x0c
+ #define ICC_REPLY_TIMEOUT_MS		12000
+-#define ICC_SEND_BUSY_RETRIES		1
++#define ICC_SEND_ATTEMPTS		3
+ #define ICC_NOTIF_HANDLERS_MAX		10
+ #define ICC_NOTIF_RING_SIZE		30
+ #define ICC_HISTORY_SIZE		32
+@@ -226,6 +230,14 @@ static inline int ps5_icc_exchange(struct ps5_icc_client *cl, void *buf)
  	return ps5_icc_query(cl, buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE);
  }
  
