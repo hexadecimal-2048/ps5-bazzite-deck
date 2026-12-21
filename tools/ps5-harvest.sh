@@ -1,10 +1,11 @@
 #!/bin/bash
 # ps5-harvest: one archive of what the project still needs to know about this console, mainly from the Slim and the
 # Pro, to post with a bug report or when asked. Read-only: it changes no setting and writes only the archive.
-#   sudo ps5-harvest [--firmware X.XX] [--quick]
-#     --firmware  the PS5 system software version (Settings > System > System Software on the PS5 side)
-#     --quick     skip the two timed samples (60 s of idle, 20 s of controller input)
-# Output: ~/ps5-harvest-<model>-<UTC time>.tar.gz, network and Bluetooth addresses masked as in ps5-report.
+# One command, no questions, about 2 minutes:  sudo ps5-harvest
+#   --firmware X.XX  add the PS5 system software version (optional)
+#   --quick          skip the 60 s idle sample and the controller sample
+# Output: ps5-harvest-<model>-<UTC time>.tar.gz in the home folder (and on the Desktop if there is one),
+# network and Bluetooth addresses masked as in ps5-report.
 set -uo pipefail
 [ "$(id -u)" = 0 ] || { echo "run it with sudo: sudo ps5-harvest"; exit 1; }
 FW="" QUICK=0
@@ -12,7 +13,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --firmware) FW=${2:-}; shift ;;
         --quick) QUICK=1 ;;
-        *) sed -n '2,8p' "$0"; exit 2 ;;
+        *) echo "usage: sudo ps5-harvest [--firmware X.XX] [--quick]"; exit 2 ;;
     esac
     shift
 done
@@ -25,9 +26,7 @@ trap 'rm -rf "$W"' EXIT
 mask() { if command -v ps5-report >/dev/null; then ps5-report --mask; else cat; fi; }
 klog() { journalctl -k -b "${1:-0}" --no-pager -o short-monotonic 2>/dev/null; }
 section() { printf '\n== %s\n' "$1"; }
-if [ -z "$FW" ] && [ -t 0 ]; then
-    read -r -p "PS5 system software version (e.g. 9.60; Enter to skip): " FW
-fi
+echo "ps5-harvest: collecting (about 2 minutes). Please leave the console alone until it says Done."
 
 # The original console's ACPI tables under GameOS 13.60: a different hash is worth a look, not an error.
 declare -A REF=(
@@ -105,7 +104,7 @@ idle_sample() {
     snap() { for s in $c/cpu0/cpuidle/state*; do n=$(basename "$s")
         echo "$n $(cat $c/cpu*/cpuidle/"$n"/usage | awk '{s+=$1} END {print s}') $(cat $c/cpu*/cpuidle/"$n"/time | awk '{s+=$1} END {print s}')"; done; }
     snap > "$W/i0"
-    echo "  idle sample: leave the console alone for 60 s" >&2
+    echo "  measuring idle for 60 s..." >&2
     sleep 60
     snap > "$W/i1"
     local cpus; cpus=$(nproc)
@@ -113,9 +112,14 @@ idle_sample() {
 }
 
 xhci_sample() {
-    # Salina xHCI (the internal Bluetooth link) interrupts while a controller is in use: MSI only, no poller
+    # Salina xHCI (the internal Bluetooth link) interrupts with a controller connected: MSI only, no poller.
+    # A connected controller sends reports all the time, so nobody needs to press anything.
+    if [ -z "$(bluetoothctl devices Connected 2>/dev/null)" ]; then
+        echo "no Bluetooth device connected: sample skipped"
+        return
+    fi
     grep -E "xhci|40:00.6" /proc/interrupts | awk '{s=0; for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+$/) s+=$i; else break; print $1, s, $NF}' > "$W/x0"
-    echo "  controller sample: press buttons on a Bluetooth controller for 20 s" >&2
+    echo "  measuring the Bluetooth controller link for 20 s..." >&2
     sleep 20
     grep -E "xhci|40:00.6" /proc/interrupts | awk '{s=0; for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+$/) s+=$i; else break; print $1, s, $NF}' > "$W/x1"
     join "$W/x0" "$W/x1" | awk '{printf "irq %s %s: %d in 20 s\n", $1, $3, $4-$2}'
@@ -162,6 +166,7 @@ rtc() {
 if [ "$QUICK" = 0 ]; then
     { section "idle sample"; idle_sample; section "Salina xHCI sample"; xhci_sample; } >> "$D/summary.txt" 2>&1
 fi
+echo "  saving logs and the ps5-report..."
 klog 0 > "$D/kernel.log"
 klog -1 > "$D/kernel-previous-boot.log"
 [ -s "$D/kernel-previous-boot.log" ] || rm -f "$D/kernel-previous-boot.log"
@@ -173,8 +178,9 @@ command -v ps5-report >/dev/null && ps5-report > "$D/ps5-report.txt" 2>&1 < /dev
 
 for f in "$D"/*.txt "$D"/*.log; do [ -f "$f" ] && mask < "$f" > "$f.m" && mv "$f.m" "$f"; done
 OUT=$H/$NAME.tar.gz
-tar -C "$W" -czf "$OUT" "$NAME" && chown "$U": "$OUT"
-grep -E "^(model|kernel):|ACPI compatibility|^driver:|BAPM: " "$D/summary.txt" | head -6
+tar -C "$W" -czf "$OUT" "$NAME" && chown "$U": "$OUT" || { echo "could not save the archive in $H"; exit 1; }
+if [ -d "$H/Desktop" ]; then cp "$OUT" "$H/Desktop/" && chown "$U": "$H/Desktop/$NAME.tar.gz"; fi
 echo
-echo "Saved $OUT"
-echo "Post that file where you were asked (a GitHub issue or the Discord thread). Addresses are masked."
+echo "Done. Saved $OUT"
+[ -d "$H/Desktop" ] && echo "     (a copy is on the Desktop: $NAME.tar.gz)"
+echo "Send that one file to whoever asked for it. Network and Bluetooth addresses in it are masked."
