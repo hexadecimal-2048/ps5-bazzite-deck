@@ -11,9 +11,9 @@ one.
 Move every client except HDMI onto it: SPCIE's own requests, fan, RTC,
 buzzer, CEC and USB-C, dropping their own reply checks (the transport
 already matches the reply to the request). USB-C sends a busy request
-(0x120b) again up to 10 times, as GameOS. One of the three button
-notification enables is refused on the original console: it is logged
-once and the others go on.
+(0x120b) again up to 10 times, as GameOS. The retail original refuses the
+reset button notification (0x0802): it is logged once and the
+others go on.
 
 diff --git a/drivers/ps5/buzzer.c b/drivers/ps5/buzzer.c
 index 8288e49e3..8272f33fc 100644
@@ -117,7 +117,7 @@ index ef7def231..c257934fe 100755
  	kfree(msg);
  	return ret;
 diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
-index 238e253c0..5c5253ef1 100644
+index 238e253c0..51483dc4a 100644
 --- a/drivers/ps5/spcie.c
 +++ b/drivers/ps5/spcie.c
 @@ -154,8 +154,9 @@ struct spcie_icc_dev {
@@ -242,7 +242,7 @@ index 238e253c0..5c5253ef1 100644
  	msg->data[1] = enable;
  
 -	return ps5_icc_exchange(cl, buf);
-+	/* A refusal is expected for one button: logged once below, not as a failure. */
++	/* A refused button is logged here, not as a failed request. */
 +	ret = ps5_icc_exchange(cl, buf);
 +	if (ret)
 +		return ret;
@@ -256,9 +256,9 @@ index 238e253c0..5c5253ef1 100644
  
 -/* Power, eject and reset buttons. */
 +/*
-+ * Power, eject and reset buttons. The EMC refuses one of the three on the
-+ * original console (p4f-r01): a refused button stays without notifications
-+ * and does not stop the others.
++ * Power, eject and reset buttons. The retail original refuses the reset
++ * button (ICC_BUTTON_RESULT_ABSENT): a refused button stays without
++ * notifications and does not stop the others.
 + */
  static int icc_button_enable_all_notifications(struct ps5_icc_client *cl, u8 enable)
  {
@@ -266,7 +266,8 @@ index 238e253c0..5c5253ef1 100644
 +	int ret, first = 0;
  	u8 type;
  
- 	for (type = 0; type < 3; type++) {
+-	for (type = 0; type < 3; type++) {
++	for (type = ICC_BUTTON_POWER; type < ICC_BUTTON_TYPES; type++) {
  		ret = icc_button_enable_notification(cl, type, enable);
 -		if (ret)
 -			return ret;
@@ -508,7 +509,7 @@ index 679703e17..cb243f6a9 100644
  }
  
 diff --git a/include/linux/ps5/icc.h b/include/linux/ps5/icc.h
-index 6bb25989f..edbec0b05 100644
+index 6bb25989f..e35b46705 100644
 --- a/include/linux/ps5/icc.h
 +++ b/include/linux/ps5/icc.h
 @@ -42,6 +42,7 @@
@@ -519,7 +520,21 @@ index 6bb25989f..edbec0b05 100644
  #define ICC_REPLY_TIMEOUT_MS		12000
  #define ICC_SEND_ATTEMPTS		3
  #define ICC_NOTIF_HANDLERS_MAX		10
-@@ -177,12 +178,17 @@ enum icc_service_id {
+@@ -120,6 +121,13 @@ enum icc_service_id {
+ 
+ /* BUTTON (8) */
+ #define ICC_CMD_BUTTON_NOTIFY_ENABLE		0x01
++/* NOTIFY_ENABLE data[0]; order as the rmux driver, GameOS knows all three kinds. */
++#define ICC_BUTTON_POWER			0
++#define ICC_BUTTON_EJECT			1
++#define ICC_BUTTON_RESET			2
++#define ICC_BUTTON_TYPES			3
++/* The retail original refuses ICC_BUTTON_RESET with this (p4f-r02): no such button, inferred. */
++#define ICC_BUTTON_RESULT_ABSENT		0x0802
+ #define ICC_NOTIF_BUTTON_POWER_DOWN		0x8010
+ #define ICC_NOTIF_BUTTON_POWER_UP		0x8011
+ 
+@@ -177,12 +185,17 @@ enum icc_service_id {
  #define ICC_CMD_USBC_GET_CCC_DEV_CONN_STATE	0x30
  #define ICC_CMD_USBC_GET_FRONT_USB_HS_PORT_TYPE	0x40
  
@@ -538,7 +553,7 @@ index 6bb25989f..edbec0b05 100644
  
  struct auxiliary_device;
  struct device;
-@@ -230,6 +236,28 @@ static inline int ps5_icc_exchange(struct ps5_icc_client *cl, void *buf)
+@@ -230,6 +243,28 @@ static inline int ps5_icc_exchange(struct ps5_icc_client *cl, void *buf)
  	return ps5_icc_query(cl, buf, ICC_MSG_MAX_SIZE, buf, ICC_MSG_MAX_SIZE);
  }
  
