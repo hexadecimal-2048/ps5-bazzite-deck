@@ -613,7 +613,7 @@ index a1a205147..000000000
 -
 -#endif
 diff --git a/drivers/ps5/led/core.c b/drivers/ps5/led/core.c
-index c079da0da..6b657835f 100644
+index c079da0da..252ad9884 100644
 --- a/drivers/ps5/led/core.c
 +++ b/drivers/ps5/led/core.c
 @@ -3,10 +3,9 @@
@@ -628,7 +628,7 @@ index c079da0da..6b657835f 100644
  #include "presets.h"
  
  static const u8 ps5_led_off_payload[] = {
-@@ -16,95 +15,87 @@ static const u8 ps5_led_off_payload[] = {
+@@ -16,95 +15,89 @@ static const u8 ps5_led_off_payload[] = {
  	0x12, 0x01, 0x02, 0x00, 0x05, 0x04, 0x00,
  };
  
@@ -751,13 +751,15 @@ index c079da0da..6b657835f 100644
  		node->cdev.name            = name;
  		node->cdev.max_brightness  = 255;
  		node->cdev.brightness_set_blocking = ps5_led_brightness_set;
++		/* One indicator behind all the classes: unbinding leaves it as it is, not off. */
++		node->cdev.flags           = LED_RETAIN_AT_SHUTDOWN;
  
 -		ret = devm_led_classdev_register(&pdev->dev, &node->cdev);
 +		ret = devm_led_classdev_register(&adev->dev, &node->cdev);
  		if (ret)
  			return ret;
  	}
-@@ -112,46 +103,19 @@ static int ps5_led_probe(struct platform_device *pdev)
+@@ -112,46 +105,19 @@ static int ps5_led_probe(struct platform_device *pdev)
  	return 0;
  }
  
@@ -1115,7 +1117,7 @@ index 07f0a9f1d..ef7def231 100755
  MODULE_DESCRIPTION("PS5 HDMI CEC driver");
 -MODULE_ALIAS("platform:ps5-cec");
 diff --git a/drivers/ps5/spcie.c b/drivers/ps5/spcie.c
-index f3684cbfe..0b0175f45 100644
+index f3684cbfe..3d05fc2be 100644
 --- a/drivers/ps5/spcie.c
 +++ b/drivers/ps5/spcie.c
 @@ -10,6 +10,7 @@
@@ -2054,7 +2056,7 @@ index f3684cbfe..0b0175f45 100644
  	device_init_wakeup(&sdev->pdev->dev, true);
  
  	/* Enable IRQs */
-@@ -981,64 +974,174 @@ static int spcie_icc_init(struct spcie_dev *sdev)
+@@ -981,64 +974,176 @@ static int spcie_icc_init(struct spcie_dev *sdev)
  	}
  	enable_irq(vector);
  
@@ -2247,16 +2249,18 @@ index f3684cbfe..0b0175f45 100644
 +};
 +MODULE_DEVICE_TABLE(auxiliary, spcie_button_ids);
 +
++/* No unbind: power-key daemons open the device once and do not come back to a new one. */
 +static struct auxiliary_driver spcie_button_driver = {
 +	.name = "button",
 +	.probe = spcie_button_probe,
 +	.id_table = spcie_button_ids,
++	.driver.suppress_bind_attrs = true,
 +};
 +
  bool spcie_is_initialized(void)
  {
  	return smp_load_acquire(&spcie_initialized);
-@@ -1073,8 +1176,8 @@ int spcie_link_consumer(struct device *consumer, u32 *chip_id)
+@@ -1073,8 +1178,8 @@ int spcie_link_consumer(struct device *consumer, u32 *chip_id)
  		return -EINVAL;
  
  	spin_lock_irqsave(&spcie_bar_lock, flags);
@@ -2267,7 +2271,7 @@ index f3684cbfe..0b0175f45 100644
  	spin_unlock_irqrestore(&spcie_bar_lock, flags);
  	if (!supplier)
  		return ret;
-@@ -1089,8 +1192,8 @@ int spcie_link_consumer(struct device *consumer, u32 *chip_id)
+@@ -1089,8 +1194,8 @@ int spcie_link_consumer(struct device *consumer, u32 *chip_id)
  		goto out;
  
  	spin_lock_irqsave(&spcie_bar_lock, flags);
@@ -2278,7 +2282,7 @@ index f3684cbfe..0b0175f45 100644
  		ret = 0;
  	}
  	spin_unlock_irqrestore(&spcie_bar_lock, flags);
-@@ -1117,15 +1220,15 @@ int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value)
+@@ -1117,15 +1222,15 @@ int spcie_bar2_180000_update_bits(u32 reg, u32 mask, u32 value)
  	u32 old;
  
  	spin_lock_irqsave(&spcie_bar_lock, flags);
@@ -2298,7 +2302,7 @@ index f3684cbfe..0b0175f45 100644
  	ret = 0;
  out:
  	spin_unlock_irqrestore(&spcie_bar_lock, flags);
-@@ -1141,13 +1244,13 @@ int spcie_pervasive0_4000_read(u32 reg, u32 *value)
+@@ -1141,13 +1246,13 @@ int spcie_pervasive0_4000_read(u32 reg, u32 *value)
  	if (!value)
  		return -EINVAL;
  	spin_lock_irqsave(&spcie_bar_lock, flags);
@@ -2315,7 +2319,7 @@ index f3684cbfe..0b0175f45 100644
  	ret = 0;
  out:
  	spin_unlock_irqrestore(&spcie_bar_lock, flags);
-@@ -1329,7 +1432,7 @@ static void spcie_publish(struct spcie_dev *dev)
+@@ -1329,7 +1434,7 @@ static void spcie_publish(struct spcie_dev *dev)
  	unsigned long flags;
  
  	spin_lock_irqsave(&spcie_bar_lock, flags);
@@ -2324,7 +2328,7 @@ index f3684cbfe..0b0175f45 100644
  	smp_store_release(&spcie_initialized, true);
  	spin_unlock_irqrestore(&spcie_bar_lock, flags);
  }
-@@ -1341,7 +1444,7 @@ static void spcie_unpublish(void)
+@@ -1341,7 +1446,7 @@ static void spcie_unpublish(void)
  	/* Drain MMIO before devres releases the BARs. */
  	spin_lock_irqsave(&spcie_bar_lock, flags);
  	smp_store_release(&spcie_initialized, false);
@@ -2333,7 +2337,7 @@ index f3684cbfe..0b0175f45 100644
  	spin_unlock_irqrestore(&spcie_bar_lock, flags);
  }
  
-@@ -1447,8 +1550,6 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+@@ -1447,8 +1552,6 @@ static int spcie_probe_locked(struct pci_dev *pdev)
  	ret = register_pm_notifier(&sdev->pm_nb);
  	if (ret) {
  		spcie_icc_remove(sdev);
@@ -2342,7 +2346,7 @@ index f3684cbfe..0b0175f45 100644
  		pci_free_irq_vectors(pdev);
  		return ret;
  	}
-@@ -1457,12 +1558,10 @@ static int spcie_probe_locked(struct pci_dev *pdev)
+@@ -1457,12 +1560,10 @@ static int spcie_probe_locked(struct pci_dev *pdev)
  	pci_set_drvdata(pdev, sdev);
  	WRITE_ONCE(spcie_chip_revision_id, sdev->chip_revision_id);
  	spcie_publish(sdev);
@@ -2358,7 +2362,7 @@ index f3684cbfe..0b0175f45 100644
  	return 0;
  }
  
-@@ -1471,7 +1570,7 @@ static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1471,7 +1572,7 @@ static int spcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	int ret;
  
  	mutex_lock(&spcie_lifecycle_lock);
@@ -2367,7 +2371,7 @@ index f3684cbfe..0b0175f45 100644
  	mutex_unlock(&spcie_lifecycle_lock);
  	return ret;
  }
-@@ -1482,13 +1581,12 @@ static void spcie_remove(struct pci_dev *pdev)
+@@ -1482,13 +1583,12 @@ static void spcie_remove(struct pci_dev *pdev)
  
  	mutex_lock(&spcie_lifecycle_lock);
  	if (dev) {
@@ -2383,7 +2387,7 @@ index f3684cbfe..0b0175f45 100644
  		pci_free_irq_vectors(pdev);
  		pci_set_drvdata(pdev, NULL);
  		WRITE_ONCE(spcie_chip_revision_id, 0);
-@@ -1496,6 +1594,7 @@ static void spcie_remove(struct pci_dev *pdev)
+@@ -1496,6 +1596,7 @@ static void spcie_remove(struct pci_dev *pdev)
  	mutex_unlock(&spcie_lifecycle_lock);
  }
  
@@ -2391,7 +2395,7 @@ index f3684cbfe..0b0175f45 100644
  static void spcie_shutdown(struct pci_dev *pdev)
  {
  	struct spcie_dev *dev;
-@@ -1505,7 +1604,6 @@ static void spcie_shutdown(struct pci_dev *pdev)
+@@ -1505,7 +1606,6 @@ static void spcie_shutdown(struct pci_dev *pdev)
  	if (dev && !dev->shutdown_started) {
  		dev->shutdown_started = true;
  		spcie_pm_unregister(dev);
@@ -2399,7 +2403,7 @@ index f3684cbfe..0b0175f45 100644
  		/* Keep ICC available for the final power command. */
  		spcie_icc_shutdown(dev);
  	}
-@@ -1517,33 +1615,37 @@ static void spcie_sleep_enter(struct spcie_icc_dev *icc_dev)
+@@ -1517,33 +1617,37 @@ static void spcie_sleep_enter(struct spcie_icc_dev *icc_dev)
  	WRITE_ONCE(icc_dev->suspended, true);
  
  	if (sleep_led) {
@@ -2453,7 +2457,7 @@ index f3684cbfe..0b0175f45 100644
  }
  
  static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
-@@ -1563,7 +1665,7 @@ static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
+@@ -1563,7 +1667,7 @@ static int spcie_pm_notify(struct notifier_block *nb, unsigned long action,
  		if (!dev->pm_prepared)
  			break;
  		dev->pm_prepared = false;
@@ -2462,7 +2466,7 @@ index f3684cbfe..0b0175f45 100644
  		break;
  	}
  
-@@ -1593,11 +1695,31 @@ static struct pci_driver spcie_driver = {
+@@ -1593,11 +1697,31 @@ static struct pci_driver spcie_driver = {
  	.remove		= spcie_remove,
  	.shutdown	= spcie_shutdown,
  	.driver.pm	= pm_sleep_ptr(&spcie_pm_ops),
