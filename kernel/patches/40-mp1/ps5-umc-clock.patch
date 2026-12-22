@@ -158,7 +158,7 @@ index f3721d148..cbaaf00b7 100644
  obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
 diff --git a/drivers/ps5/umc.c b/drivers/ps5/umc.c
 new file mode 100644
-index 000000000..dd213348a
+index 000000000..e971175c3
 --- /dev/null
 +++ b/drivers/ps5/umc.c
 @@ -0,0 +1,225 @@
@@ -170,8 +170,8 @@ index 000000000..dd213348a
 + * (WP-T2B, DEC-CLK). Two readings and the time between them give the clock.
 + *
 + * Strictly read-only: a console whose counter is not running has no reading,
-+ * and Linux never starts it. What the other counters count is not known, so
-+ * they are in debugfs only, raw.
++ * and Linux never starts it. The other counters, two of which count the data
++ * read and written, are in debugfs only, raw.
 + */
 +
 +#define pr_fmt(fmt) "ps5_umc: " fmt
@@ -476,10 +476,10 @@ index 000000000..4dcc391fd
 +
 +kunit_test_suite(umc_test_suite);
 diff --git a/include/linux/ps5/soc.h b/include/linux/ps5/soc.h
-index e025d78c3..44921c60e 100644
+index e025d78c3..66c7bfc42 100644
 --- a/include/linux/ps5/soc.h
 +++ b/include/linux/ps5/soc.h
-@@ -36,18 +36,33 @@
+@@ -36,18 +36,39 @@
  
  /*
   * UMC over SMN (F-072, F-088): (umc << 20) | 0x50000 | channel * 0x2000 |
@@ -490,7 +490,7 @@ index e025d78c3..44921c60e 100644
 + * Its performance monitor, as read on the original console (WP-T2B): a
 + * control word, five event selectors from 0xd04, and 64-bit counters, low
 + * word first: the memory clock at 0xd20, then one per selector from 0xd28.
-+ * The fifth pair (0xd14, 0xd48) is inferred from the spacing. GameOS starts
++ * The fifth pair is 0xd14 and 0xd48 (it counts, cal-r01). GameOS starts
 + * it and it keeps running under Linux; nothing in Linux writes it. The
 + * layout holds for CPUIDs below PS5_CPUID_UMC_SPLIT. GameOS uses other
 + * offsets from there and from PS5_CPUID_VIOLA_FIRST (F-051), not decoded.
@@ -501,6 +501,8 @@ index e025d78c3..44921c60e 100644
  #define PS5_UMC_PERFMON_CTL		0xd00
 -#define PS5_UMC_PERFMON_FIRST		0xd04
 -#define PS5_UMC_PERFMON_LAST		0xd44
+-#define PS5_UMC_PERFMON_EVENT_A		0x80000126
+-#define PS5_UMC_PERFMON_EVENT_B		0x80000226
 +#define PS5_UMC_PERFMON_CTL_RUNNING	0x82000000	/* as GameOS leaves it */
 +#define PS5_UMC_PERFMON_SEL(n)		(0xd04 + (n) * 4)
 +#define PS5_UMC_PERFMON_SELECTORS	5
@@ -508,12 +510,18 @@ index e025d78c3..44921c60e 100644
 +#define PS5_UMC_PERFMON_CLK_HI		0xd24
 +#define PS5_UMC_PERFMON_CTR_LO(n)	(0xd28 + (n) * 8)
 +#define PS5_UMC_PERFMON_CTR_HI(n)	(0xd2c + (n) * 8)
-+/* selector values found, in order; the events have no public names */
- #define PS5_UMC_PERFMON_EVENT_A		0x80000126
- #define PS5_UMC_PERFMON_EVENT_B		0x80000226
++/*
++ * Selector values found, in order. The first two count 32-byte bursts read and
++ * written: GPU fills and copies of a known size at 500 MHz and in boost, and
++ * CPU copies, agree within 0.3% (cal-r02). The next two stayed at 0 under all
++ * of these loads. The last rises with any traffic, but not in step with bytes.
++ */
++#define PS5_UMC_PERFMON_EVENT_READ	0x80000126
++#define PS5_UMC_PERFMON_EVENT_WRITE	0x80000226
  #define PS5_UMC_PERFMON_EVENT_C		0x80000127
 +#define PS5_UMC_PERFMON_EVENT_D		0x80000227
 +#define PS5_UMC_PERFMON_EVENT_E		0x80000025
++#define PS5_UMC_PERFMON_BURST_BYTES	32
  /* UMC init picks memory P-states by comparing the memory clock to these. */
  #define PS5_UMC_MCLK_LOW_MHZ		1750
  #define PS5_UMC_MCLK_HIGH_MHZ		2250
