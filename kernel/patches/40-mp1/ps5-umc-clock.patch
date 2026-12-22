@@ -17,6 +17,9 @@ the Slim and the Pro use other offsets (F-051), so they have no sensor
 yet. debugfs ps5_umc/registers shows the raw monitor registers of every
 channel, for calibrating the traffic counters and for those layouts.
 
+The time between readings is the raw monotonic clock: NTP slews the
+others by up to 8% after a wake, which read as 1902 MHz (cal-r01).
+
 ps5_umc.enable=0 turns it off. The register map goes in
 <linux/ps5/soc.h>.
 
@@ -155,10 +158,10 @@ index f3721d148..cbaaf00b7 100644
  obj-$(CONFIG_PS5_USBC_DP) += ps5_usbc_dp.o
 diff --git a/drivers/ps5/umc.c b/drivers/ps5/umc.c
 new file mode 100644
-index 000000000..f5a590dc0
+index 000000000..dd213348a
 --- /dev/null
 +++ b/drivers/ps5/umc.c
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,225 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * PS5 memory clock sensor. Each memory channel's controller (UMC) has a
@@ -205,9 +208,15 @@ index 000000000..f5a590dc0
 +#define UMC_REGS_FIRST		PS5_UMC_PERFMON_CTL
 +#define UMC_REGS_LAST		0xdfc
 +
++/*
++ * Raw monotonic time, as NTP slews the other clocks, by up to 8% after a wake.
++ * It leaves out time suspended, which the counter does not, so that is kept
++ * to tell samples on either side of a suspend.
++ */
 +struct umc_sample {
 +	u64 clocks;
-+	u64 ns;		/* boot time, which counts on through suspend as the counter does */
++	u64 ns;
++	ktime_t asleep;
 +};
 +
 +static DEFINE_MUTEX(umc_lock);	/* the sample and the last clock */
@@ -226,7 +235,7 @@ index 000000000..f5a590dc0
 +{
 +	u64 ns, rate;
 +
-+	if (b->ns <= a->ns || b->clocks < a->clocks)
++	if (b->ns <= a->ns || b->clocks < a->clocks || b->asleep != a->asleep)
 +		return -EAGAIN;
 +	ns = b->ns - a->ns;
 +	if (ns < UMC_WINDOW_MIN_NS || ns > UMC_WINDOW_MAX_NS)
@@ -261,9 +270,9 @@ index 000000000..f5a590dc0
 +		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_HI, &hi);
 +		if (ret)
 +			return ret;
-+		start = ktime_get_boottime_ns();
++		start = ktime_get_raw_ns();
 +		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_LO, &lo);
-+		end = ktime_get_boottime_ns();
++		end = ktime_get_raw_ns();
 +		if (ret)
 +			return ret;
 +		ret = umc_read(0, 0, PS5_UMC_PERFMON_CLK_HI, &again);
@@ -273,6 +282,7 @@ index 000000000..f5a590dc0
 +			continue;
 +		s->clocks = (u64)hi << 32 | lo;
 +		s->ns = start + (end - start) / 2;
++		s->asleep = ktime_mono_to_any(0, TK_OFFS_BOOT);
 +		return 0;
 +	}
 +	return -EAGAIN;
@@ -295,7 +305,7 @@ index 000000000..f5a590dc0
 +	guard(mutex)(&umc_lock);
 +	/* Several readers at once share a clock rather than shorten its window. */
 +	if (umc_last_valid && umc_last_khz &&
-+	    ktime_get_boottime_ns() - umc_last.ns < UMC_WINDOW_MIN_NS) {
++	    ktime_get_raw_ns() - umc_last.ns < UMC_WINDOW_MIN_NS) {
 +		*khz = umc_last_khz;
 +		return 0;
 +	}
@@ -328,7 +338,7 @@ index 000000000..f5a590dc0
 +
 +/*
 + * Every register of every channel's monitor page, for calibration and for the
-+ * layouts of the Slim and the Pro: "umc channel boot-time-ns", then the words
++ * layouts of the Slim and the Pro: "umc channel raw-monotonic-ns", then the words
 + * from 0xd00 up. A word that reads all ones or fails is "-".
 + */
 +static int registers_show(struct seq_file *m, void *unused)
@@ -338,7 +348,7 @@ index 000000000..f5a590dc0
 +
 +	for (umc = 0; umc < PS5_UMC_MAX; umc++) {
 +		for (ch = 0; ch < PS5_UMC_CHANNELS; ch++) {
-+			seq_printf(m, "%u %u %llu", umc, ch, ktime_get_boottime_ns());
++			seq_printf(m, "%u %u %llu", umc, ch, ktime_get_raw_ns());
 +			for (offset = UMC_REGS_FIRST; offset <= UMC_REGS_LAST; offset += 4) {
 +				if (umc_read(umc, ch, offset, &val))
 +					seq_puts(m, " -");
@@ -379,10 +389,10 @@ index 000000000..f5a590dc0
 +#endif
 diff --git a/drivers/ps5/umc_test.c b/drivers/ps5/umc_test.c
 new file mode 100644
-index 000000000..345f2e973
+index 000000000..4dcc391fd
 --- /dev/null
 +++ b/drivers/ps5/umc_test.c
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,82 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * KUnit tests for the memory clock sensor: the clock between two samples,
@@ -427,6 +437,11 @@ index 000000000..345f2e973
 +	b.ns = a.ns + NSEC_PER_SEC;
 +	b.clocks = a.clocks - 1;
 +	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	/* a suspend in between */
++	b.clocks = a.clocks + 1743730000;
++	b.asleep = a.asleep + NSEC_PER_SEC;
++	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -EAGAIN);
++	b.asleep = a.asleep;
 +	/* a stopped counter, and one that counts something else */
 +	b.clocks = a.clocks;
 +	KUNIT_EXPECT_EQ(test, umc_clock_khz(&a, &b, &khz), -ERANGE);

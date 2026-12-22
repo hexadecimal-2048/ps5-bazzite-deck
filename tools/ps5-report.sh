@@ -672,6 +672,10 @@ sudo -n cat /sys/kernel/debug/ps5_mp1/clock_policy 2>/dev/null | awk '
     if (v["gfx_clock_out_of_range"]) print "    last out-of-range value: " v["gfx_clock_last_out_of_range_mhz"] " MHz"
     if (v["gfx_clock_blocked"]) print "    readings stopped: the SMU mailbox failed"
   }'
+MCLK=${GCLK%freq1_input}freq2_input
+if [ ! -e "$MCLK" ]; then echo "  Memory clock: no measured value exposed"
+elif HZ=$(timeout 2 cat "$MCLK" 2>/dev/null) && [[ "$HZ" =~ ^[0-9]+$ ]]; then echo "  Memory clock: $((HZ / 1000000)) MHz, measured (1750 nominal)"
+else echo "  Memory clock: no reading (counter not running)"; fi
 if [ -n "$FH" ]; then
   PWM=$(timeout 2 cat "$FH/pwm1" 2>/dev/null)
   if [[ "$PWM" =~ ^[0-9]{1,3}$ ]] && (( 10#$PWM <= 255 )); then
