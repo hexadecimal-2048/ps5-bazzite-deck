@@ -17,9 +17,14 @@ fi
 # as in mesa/build-radv.sh: Terra for the -devel packages that must match the installed libraries, and the arch on every one
 dnf5 config-manager setopt terra.enabled=1 terra-mesa.enabled=1
 dnf5 -y install --setopt=install_weak_deps=False gcc gcc-c++ meson ninja-build patch git-core pkgconf-pkg-config glslang python3-mako \
-    {glibc-devel,libstdc++-devel,libstdc++-static,dbus-devel,glfw-devel,json-devel,libglvnd-devel,libX11-devel,libxkbcommon-devel,spdlog-devel,wayland-devel}.x86_64
+    {glibc-devel,libstdc++-devel,libstdc++-static,dbus-devel,json-devel,libglvnd-devel,libX11-devel,libxkbcommon-devel,spdlog-devel,wayland-devel}.x86_64
 
 W=$(mktemp -d)
+# glfw-devel also asks for mesa-libGLU-devel, which Bazzite's exclusion of Fedora's Mesa leaves out and MangoHud doesn't use
+dnf5 -y download --arch=x86_64 --destdir="$W/rpm" glfw-devel
+rpm -i --nodeps "$W"/rpm/glfw-devel-*.rpm
+pkg-config --exists --print-errors dbus-1 gl glfw3 nlohmann_json spdlog wayland-client x11 xkbcommon
+
 git clone -q --depth 1 --branch "v$MANGOHUD_VERSION" "https://github.com/$MANGOHUD_REPO" "$W/src"
 [ "$(git -C "$W/src" rev-parse HEAD)" = "$MANGOHUD_COMMIT" ] || { echo "v$MANGOHUD_VERSION is not $MANGOHUD_COMMIT"; exit 1; }
 for p in "$M"/patches/*.patch; do patch -d "$W/src" -p1 -s --no-backup-if-mismatch < "$p"; done
