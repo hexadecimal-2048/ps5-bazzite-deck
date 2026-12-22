@@ -14,9 +14,11 @@ the MAC off the bus, reset it and bring MAC, PHY and rings up again from
 a work item, at once and then after 5 and 30 seconds; a minute without a
 failure starts the count again. A second TX timeout with nothing sent in
 between also gets the full reset, since a new ring alone did not help.
-PHY setup is tried up to 3 times. Suspend never fails for the network,
-and a failed start at resume is retried by the same work. mts.recovery=0
-turns the automatic recovery off; down and up then does it.
+PHY setup is tried up to 3 times. Suspend never fails for the network. A
+failed start when the interface is set up or at resume leaves it up
+without a carrier and is retried by the same work, since network managers
+do not set an interface up again after an error. mts.recovery=0 turns the
+automatic recovery off; down and up then does it.
 
 ethtool shows speed and duplex and, with -S, the driver's counters
 including failures and recoveries. The PHY suspend value GameOS writes is
@@ -83,7 +85,7 @@ index 46297ec13..8516f7906 100644
  
  #endif /* _MTS_H */
 diff --git a/drivers/net/ethernet/sony/mts_main.c b/drivers/net/ethernet/sony/mts_main.c
-index fe9a757c5..336848520 100644
+index fe9a757c5..cb5ec2124 100644
 --- a/drivers/net/ethernet/sony/mts_main.c
 +++ b/drivers/net/ethernet/sony/mts_main.c
 @@ -17,12 +17,47 @@
@@ -478,7 +480,7 @@ index fe9a757c5..336848520 100644
  }
  
  static int gbe_open(struct net_device *dev)
-@@ -832,9 +1063,7 @@ static int gbe_open(struct net_device *dev)
+@@ -832,19 +1063,26 @@ static int gbe_open(struct net_device *dev)
  	struct gbe_priv *p = netdev_priv(dev);
  	int ret;
  
@@ -489,7 +491,27 @@ index fe9a757c5..336848520 100644
  	ret = request_irq(p->irq, gbe_isr, IRQF_SHARED, dev->name, p);
  	if (ret)
  		return ret;
-@@ -856,7 +1085,7 @@ static int gbe_stop(struct net_device *dev)
+ 
+ 	ret = gbe_start(p, false);
+-	if (ret) {
++	if (ret && !recovery) {
+ 		free_irq(p->irq, p);
+ 		return ret;
+ 	}
+ 	netif_start_queue(dev);
++	if (ret) {
++		/*
++		 * Up without a carrier until the recovery succeeds: network
++		 * managers set the interface up once, also after sleep, and
++		 * do not try again after an error.
++		 */
++		gbe_schedule_recovery(p);
++		return 0;
++	}
+ 
+ 	gbe_link_change(p);
+ 	schedule_delayed_work(&p->link_poll, HZ);
+@@ -856,7 +1094,7 @@ static int gbe_stop(struct net_device *dev)
  {
  	struct gbe_priv *p = netdev_priv(dev);
  
@@ -498,7 +520,7 @@ index fe9a757c5..336848520 100644
  	gbe_quiesce(p);
  
  	free_irq(p->irq, p);
-@@ -867,12 +1096,23 @@ static int gbe_stop(struct net_device *dev)
+@@ -867,12 +1105,23 @@ static int gbe_stop(struct net_device *dev)
  static void gbe_tx_timeout(struct net_device *dev, unsigned int txqueue)
  {
  	struct gbe_priv *p = netdev_priv(dev);
@@ -522,7 +544,7 @@ index fe9a757c5..336848520 100644
  
  	gbe_init_tx_ring(p);
  	dma_wmb();
-@@ -968,6 +1208,8 @@ static int gbe_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -968,6 +1217,8 @@ static int gbe_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	netdev->threaded = true;
  	netif_napi_add(netdev, &p->napi, gbe_poll);
  	INIT_DELAYED_WORK(&p->link_poll, gbe_link_poll_work);
@@ -531,7 +553,7 @@ index fe9a757c5..336848520 100644
  
  	/* device has no intx pin so msi is the only optoin here */
  	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
-@@ -1004,6 +1246,7 @@ static void gbe_remove(struct pci_dev *pdev)
+@@ -1004,6 +1255,7 @@ static void gbe_remove(struct pci_dev *pdev)
  	struct gbe_priv *p = netdev_priv(netdev);
  
  	unregister_netdev(netdev);
@@ -539,7 +561,7 @@ index fe9a757c5..336848520 100644
  	netif_napi_del(&p->napi);
  	pci_set_drvdata(pdev, NULL);
  	gbe_glue_unmap(p);
-@@ -1018,51 +1261,31 @@ static int gbe_suspend(struct device *dev)
+@@ -1018,51 +1270,31 @@ static int gbe_suspend(struct device *dev)
  {
  	struct net_device *netdev = dev_get_drvdata(dev);
  	struct gbe_priv *p = netdev_priv(netdev);
@@ -602,7 +624,7 @@ index fe9a757c5..336848520 100644
  }
  
  static void gbe_shutdown(struct pci_dev *pdev)
-@@ -1100,3 +1323,7 @@ module_pci_driver(gbe_driver);
+@@ -1100,3 +1332,7 @@ module_pci_driver(gbe_driver);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("Armandas Kvietkus");
  MODULE_DESCRIPTION("PlayStation 5 Gigabit Ethernet driver");
