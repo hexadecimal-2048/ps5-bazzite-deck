@@ -2,6 +2,38 @@
 
 Changes per release. What an image is built from: `/usr/share/ps5-bazzite-bootc/VERSION` on the console.
 
+## [v3.5.20] – unreleased
+Pre-release on top of v3.5.19.
+- KDE no longer connects Bluetooth devices by itself after a wake and at login (`/etc/xdg/bluedevilglobalrc`, dirtymisfit): its connection crossed the controller's own, which BlueZ then refused (`Refusing input device connect: Operation already in progress`), and the controller stayed connected without sending anything
+- `ps5-bt-wake`: a DualSense that is connected after a wake but sends no reports is disconnected, so the next press of PS brings it back
+- `60-display/ps5-flava3-surround.patch` (#132): on FLAVA3, 5.1 and 7.1 LPCM work without `hdmi.audio_channels`. The HDA driver passes on the channel count of the stream it prepares, and the chip's count and allocation follow. `hdmi.audio_channels` is -1 by default; 2 to 8 still fix the count. VERDE stays at two channels unless the option is set
+- `60-display/ps5-verde-freesync.patch`: `hdmi.verde_freesync=1` (default off) offers VRR on VERDE to displays that have a FreeSync range but no HDMI VRR, with AMD's FreeSync packet in the SPD InfoFrame (mihirishere6, LG HDR 4K)
+- Checked here: all 116 patches apply on 7.3.9 (`d88db0afb`), the objects they touch build with W=1 and no warnings. Not run on a console
+
+## [v3.5.19] – 2026-12-22
+Pre-release on top of v3.5.18. Reuses v3.5.10's loader. #255, #257, #258.
+- `60-display/ps5-flava3-vrr-after-link.patch` (#147): on by default. At 2160p100/120 the switch to VRR waits for the FRL link, confirmed by wixxzblu on an original PS5 (LG G2) with v3.5.18; `hdmi.vrr_after_link=0` brings the fixed 250 ms back
+- `60-display/ps5-flava3-hdcp-auto.patch` (#189): in v3.5.18 the HDMI driver's probe sent mode 3 before MP1 had read the SMU version. On an original PS5 the probe now sends nothing; amdgpu sends the right mode before each output start. The mode is logged on every change
+- `60-display/ps5-flava3-frl-yuv420.patch` (#238): modes that the EDID lists as 4:2:0 only are no longer dropped with `hdmi.frl_yuv420=1` (Gigabyte M28U). A log line when the bridge's DP side does not list 4:2:0
+- `70-connectivity/ps5-pro-bluetooth.patch` (#255): the Pro starts its Bluetooth module as in v3.5.16. The Salina xHCI poller runs there again (`xhci_hcd.salina_poll` is now -1 automatic, 0 or 1), the default page scan is back for `0e8d:3605`, and on every model a USB calibration count that reads all ones is a warning, not a probe failure
+- `ps5-report` shows every HDCP mode that was sent
+- Checked here: all 114 patches apply on 7.3.9 (`d88db0afb`); the objects they touch and amdgpu build with W=1 and no warnings, KUnit passes (CI). Not run on a console
+
+## [v3.5.18] – 2026-12-22
+Pre-release on top of v3.5.17. Reuses v3.5.10's loader. #252 to #254.
+- `60-display/ps5-edid-extension-count.patch` (#226): `edid_ext_blocks()` follows the HF-EEODB, for all seven EDID parsers in `hdmi.c`
+- `60-display/ps5-flava3-hdcp-auto.patch` (#189): `hdmi.flava3_hdcp` defaults to -2: mode 2 when the SMU firmware is `0x00335900` or older, 3 otherwise. MP1 records the SMU version as soon as it is read. Known versions: 4.50 `0x00335900`, other original PS5s `0x00335a00`, Slim `0x004a1400`
+- `60-display/ps5-usbc-dp-devices.patch` (#251, from ps5-linux-patches #72): `usbc_dp.extra_device=`, default VIA, Realtek, Cypress, TI and ITE; Sony's table alone if the controller refuses it. Not taken: starting by itself, the vendor search, hiding the HDMI output
+- `60-display/ps5-no-rgba8888.patch` (same source): no plane lists RGBA8888, which always failed
+- `60-display/ps5-flava3-frl-yuv420.patch` (#238): `hdmi.frl_yuv420=1` (default off): 2160p100/120 as 4:2:0 at 8 bpc at Max_FRL_Rate 3, with the bridge values of ps5-linux-patches
+- `60-display/ps5-verde-audio-infoframe.patch` (#132): channel count, allocation and checksum in VERDE's audio InfoFrame; with two channels the same bytes as before
+- `60-display/ps5-flava3-frl-audio.patch`: with more than two channels, the audio setup is sent again once the FRL link is up
+- `60-display/ps5-stale-cursor.patch` (#201): `dcn201_program_pipe()` turns the cursor off on a full update of a pipe whose stream has none. DCN 2.0.1 has no plane power gating to reset it, so the desktop's cursor stayed on over freed memory
+- `60-display/ps5-flava3-vrr-after-link.patch` (#147): `hdmi.vrr_after_link=1` (default off, writable at runtime): at 2160p100/120 the switch to VRR waits for the FRL link
+- `ps5-report` shows the HDCP mode that was sent with the SMU firmware, and the two new HDMI switches
+- `60-ps5-boot.rules` (#121): `link_priority=10` for the partition labelled `boot`
+- Checked here: all 113 patches apply on 7.3.9 (`d88db0afb`); every object the patches touch and amdgpu build with W=1 and no warnings, KUnit passes (CI on #252 and #253); the EDID count against seven made-up EDIDs and the audio InfoFrame checksum for 2 to 8 channels; `udevadm verify`; property and script tests. Not run on any console
+
 ## [v3.5.17] – 2026-12-22
 Pre-release on top of v3.5.16. Reuses v3.5.10's loader. Delta's #229 to #237, #239, #241 to #247 and #249.
 - #230 `40-mp1/ps5-core-pstate-query.patch`: `/sys/kernel/debug/ps5_mp1/core_pstate`, the SMU's P-state per core. `LEGACY_ETC` dropped from the kernel build

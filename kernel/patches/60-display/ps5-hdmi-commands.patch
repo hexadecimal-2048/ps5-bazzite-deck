@@ -10,14 +10,16 @@ time and send a cut or mixed program.
 
 Build each program in the caller's own struct hdmi_prog instead. The builder
 moves to hdmi-prog.c. It refuses a program that does not fit, where the old
-one wrote on past the end. The three places that put bytes together by hand
-to stay clear of the global buffer use it too.
+one wrote on past the end. The places that put bytes together by hand to stay
+clear of the global buffer use it too.
 
-The EMC answers each program with a result, which only register reads and the
-VRR switch looked at. GameOS checks all of them. Send programs through
-ps5_icc_request() and log a refused one by name. The setup programs still
-return success then, as they always did: which of them are refused in normal
-use is not known yet, and a harmless refusal must not take VRR or 4K120 away.
+The EMC answers each program with a result, which only register reads, the
+VRR switch and the audio setup after a 4K120 link looked at. GameOS checks
+all of them. Send programs through ps5_icc_request() and log a refused one by
+name. The setup programs still return success then, as they always did. An
+original PS5 (FLAVA3) refused none in 504 programs of mode sets, replugs,
+sleep and VRR, but VERDE has not been tried, and a harmless refusal there must
+not take VRR or 4K120 away.
 
 VERDE no longer gets a program without commands on every EDID announcement.
 
@@ -540,10 +542,10 @@ index 000000000..bd61c225c
 +
 +kunit_test_suite(hdmi_prog_test_suite);
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 9b3b3b028..4f127ff8c 100755
+index 1fbf78d4c..a505a2534 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
-@@ -35,108 +35,13 @@
+@@ -36,108 +36,13 @@
  #include <drm/drm_fb_helper.h>
  #include <drm/drm_modeset_lock.h>
  
@@ -654,7 +656,7 @@ index 9b3b3b028..4f127ff8c 100755
  static u8 hdmi_ic_type;
  static u8 tmds_polarity;
  static u8 tmds_ch_swap;
-@@ -272,261 +177,58 @@ static bool bt2020_enabled;
+@@ -291,261 +196,58 @@ static bool bt2020_enabled;
   * dyndbg="file drivers/ps5/hdmi.c +p" (boot) or via /sys/kernel/debug/dynamic_debug/control.
   */
  
@@ -953,7 +955,7 @@ index 9b3b3b028..4f127ff8c 100755
  
  /*
   * From the official driver (Slip, ps5-linux-patches c8fe83a): the PS5 OS sends the HDCP mode (5/1)
-@@ -540,14 +242,15 @@ MODULE_PARM_DESC(verde_hdcp, "VERDE: HDCP mode sent at the next HDMI init or res
+@@ -559,14 +261,15 @@ MODULE_PARM_DESC(verde_hdcp, "VERDE: HDCP mode sent at the next HDMI init or res
  
  static void verde_send_hdcp_mode(void)
  {
@@ -972,15 +974,17 @@ index 9b3b3b028..4f127ff8c 100755
  	pr_info("verde: HDCP mode %d sent: %d\n", mode, ret);
  }
  
-@@ -564,162 +267,99 @@ MODULE_PARM_DESC(flava3_hdcp, "FLAVA3: HDCP mode sent before each HDMI output st
- 
- static void flava3_send_hdcp_mode(void)
- {
+@@ -605,6 +308,7 @@ static void flava3_send_hdcp_mode(void)
+ 	static int logged_mode = -1;
+ 	int mode = flava3_hdcp_mode();
+ 	static u32 logged_smu;
 +	struct hdmi_prog p;
- 	int mode = READ_ONCE(flava3_hdcp);
  	int ret;
  
  	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3 || mode < 0 || mode > 3)
+@@ -616,10 +320,10 @@ static void flava3_send_hdcp_mode(void)
+ 	if (READ_ONCE(flava3_hdcp) == FLAVA3_HDCP_AUTO && !READ_ONCE(hdmi_dev) &&
+ 	    ps5_model() == PS5_MODEL_ORIGINAL && !smu)
  		return;
 -	i2c_init(4);
 -	i2c_cmd_5_1(mode);
@@ -990,8 +994,11 @@ index 9b3b3b028..4f127ff8c 100755
 +	hdmi_prog_hdcp_mode(&p, mode);
 +	hdmi_prog_mask(&p, 0x7021, 0x00, 0xf0);
 +	ret = hdmi_send(&p);
- 	if (ret)
+ 	if (ret) {
  		pr_warn("flava3: HDCP mode %d not sent: %d\n", mode, ret);
+ 		return;
+@@ -630,149 +334,85 @@ static void flava3_send_hdcp_mode(void)
+ 	logged_smu = smu;
  }
  
 -static void i2c_cmd_5_3(u8 unk)
@@ -1181,7 +1188,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  void ps5_hdmi_system_resume(void)
-@@ -727,7 +367,7 @@ void ps5_hdmi_system_resume(void)
+@@ -780,7 +420,7 @@ void ps5_hdmi_system_resume(void)
  	verde_send_hdcp_mode();
  	if (hdmi_ic_type == HDMI_IC_TYPE_FLAVA3) {
  		/* Not programmed: on some TVs these make the bridge re-announce during the first modeset and lose video. */
@@ -1190,7 +1197,7 @@ index 9b3b3b028..4f127ff8c 100755
  		// sceSetHdcpSequence1st();
  		// sceSetHdcpSequence2nd();
  		// sceSetHdcpSequence3rd();
-@@ -745,78 +385,85 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_system_resume);
+@@ -798,78 +438,85 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_system_resume);
  
  static void sceDisableEncode(void)
  {
@@ -1335,7 +1342,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  static bool vrr_stock_setup(void);
-@@ -824,89 +471,97 @@ static bool setup_frl;		/* the running setup is the 4K120 FRL one */
+@@ -877,89 +524,97 @@ static bool setup_frl;		/* the running setup is the 4K120 FRL one */
  
  static void configVSyncSettingFlava3(void)
  {
@@ -1504,7 +1511,7 @@ index 9b3b3b028..4f127ff8c 100755
  	if (vrr_stock_setup()) {
  		/* VRR: stock's full PHY tail (lane selectors), part of every setup VRR worked with */
  		static const u8 tail[][2] = {
-@@ -915,81 +570,85 @@ static void initHdmiPhyForFlava3_1st(void)
+@@ -968,81 +623,85 @@ static void initHdmiPhyForFlava3_1st(void)
  		int i;
  
  		for (i = 0; i < ARRAY_SIZE(tail); i++) {
@@ -1656,7 +1663,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  static bool hdmi_mode_is_hi_rate(const struct drm_display_mode *mode);
-@@ -1148,22 +807,15 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+@@ -1224,38 +883,27 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
  /* one chip register, read through the EMC */
  static int hdmi_reg_read(u16 reg, u8 *val)
  {
@@ -1685,7 +1692,34 @@ index 9b3b3b028..4f127ff8c 100755
  	return ret;
  }
  
-@@ -1279,20 +931,23 @@ static u8 ps5_frl_index(u8 vic)
+ /*
+  * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
+  * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
+- * sends the same programs again once the link is up, without the shared i2c_ctx.
++ * sends the same programs again once the link is up. Under flava3_audio_lock.
+  */
+-static struct {
+-	u8 buf[ICC_MSG_MAX_SIZE];
+-	int len;
+-} flava3_audio[2];
++static struct hdmi_prog flava3_audio[2];
+ static bool flava3_surround;
+ static int stream_channels = 2;		/* of the last PCM stream, ps5_hdmi_set_stream_channels() */
+ static DEFINE_MUTEX(flava3_audio_lock);
+-static int vrr_icc(const u8 *body, int n);
+ static void vrr_follow_after_link(void);
+ static int flava3_send_channels(void);
+ 
+@@ -1267,7 +915,7 @@ static void flava3_audio_again(void)
+ 	if (!flava3_surround)
+ 		return;
+ 	for (i = 0; i < ARRAY_SIZE(flava3_audio) && !ret; i++)
+-		ret = vrr_icc(flava3_audio[i].buf, flava3_audio[i].len);
++		ret = hdmi_send_checked(&flava3_audio[i]);
+ 	if (!ret)
+ 		ret = flava3_send_channels();
+ 	pr_info("hdmi: audio channels set again after the 4K120 link came up (%d)\n", ret);
+@@ -1387,20 +1035,23 @@ static u8 ps5_frl_index(u8 vic)
  /* Source Product Description "SCEI" / "PS5", sent by the PS5 OS in FRL modes */
  static void sendSpdFlava3(void)
  {
@@ -1718,7 +1752,7 @@ index 9b3b3b028..4f127ff8c 100755
  	u8 data[] = {0x30, 0x5b, 0x09, 0x00,
  		     0x02, 0x08, 0x02, 0x01, 0x01, 0x70, 0x11, 0x07,
  		     0x03, 0x08, 0x03, 0x01, 0x00, 0x70, 0x11, 0xff,
-@@ -1305,29 +960,31 @@ static void sceSetFrlLinkUpSequence(u8 vic)
+@@ -1413,29 +1064,31 @@ static void sceSetFrlLinkUpSequence(u8 vic)
  		     0x02, 0x08, 0x02, 0x01, 0x01, 0x72, 0x04, 0x40,
  		     0x03, 0x08, 0x03, 0x01, 0x00, 0x72, 0x04, 0x40};
  
@@ -1768,7 +1802,7 @@ index 9b3b3b028..4f127ff8c 100755
  	scrambling = false;
  }
  
-@@ -1348,7 +1005,7 @@ static bool hdmi_mode_is_preset(const struct drm_display_mode *mode)
+@@ -1456,7 +1109,7 @@ static bool hdmi_mode_is_preset(const struct drm_display_mode *mode)
  
  static bool manual_timing;
  
@@ -1777,7 +1811,7 @@ index 9b3b3b028..4f127ff8c 100755
  {
  	u16 hstart = mode->htotal - mode->hsync_start - 2;
  	u16 vstart = mode->vtotal - mode->vsync_start + 1;
-@@ -1360,176 +1017,180 @@ static void setManualTimingFlava3(const struct drm_display_mode *mode)
+@@ -1468,176 +1121,180 @@ static void setManualTimingFlava3(const struct drm_display_mode *mode)
  	u32 vsync = (u32)mode->htotal * (mode->vsync_end - mode->vsync_start) - 1;
  	u16 clock = mode->clock / 1000;
  
@@ -1803,6 +1837,7 @@ index 9b3b3b028..4f127ff8c 100755
 +	struct hdmi_prog p;
  	u8 vic = drm_match_cea_mode(mode);
  	bool manual = !hdmi_mode_is_preset(mode);
+ 	bool yuv420 = ps5_mode_frl(vic) && READ_ONCE(frl_420);
  
 -	i2c_init(1);
 -	i2c_mask(0x7021, 0x00, 0xf0);
@@ -1862,24 +1897,23 @@ index 9b3b3b028..4f127ff8c 100755
 +		hdmi_prog_write_data(&p, 0x7227, (u8[]){idx, 0x00}, 2);
 +		hdmi_prog_write_data(&p, 0x7070, (u8[]){idx, idx, 0x00, 0x00, 0x00, 0x00}, 6);
  	}
--	i2c_write(0x70c0, 0xdc);
--	i2c_write(0x621b, 0x00);
--	i2c_write(0x629a, 0x00);
-+	hdmi_prog_write(&p, 0x70c0, 0xdc);
-+	hdmi_prog_write(&p, 0x621b, 0x00);
-+	hdmi_prog_write(&p, 0x629a, 0x00);
- 	avi_rgb = !yuv422;
+-	i2c_write(0x70c0, yuv420 ? 0xc0 : 0xdc);
+-	i2c_write(0x621b, yuv420 ? 0x01 : 0x00);
+-	i2c_write(0x629a, yuv420 ? 0x08 : 0x00);
++	hdmi_prog_write(&p, 0x70c0, yuv420 ? 0xc0 : 0xdc);
++	hdmi_prog_write(&p, 0x621b, yuv420 ? 0x01 : 0x00);
++	hdmi_prog_write(&p, 0x629a, yuv420 ? 0x08 : 0x00);
+ 	avi_rgb = !yuv422 && !yuv420;
  	/* Set color format */
- 	if (yuv422) {
+ 	if (yuv422 || yuv420)
 -		i2c_write_data(0x70c4, (u8[]){0x04, 0x04}, 2);
 +		hdmi_prog_write_data(&p, 0x70c4, (u8[]){0x04, 0x04}, 2);
- 	} else {
+ 	else
 -		i2c_write_data(0x70c4, (u8[]){0x08, 0x08}, 2);
-+		hdmi_prog_write_data(&p, 0x70c4, (u8[]){0x08, 0x08}, 2);
- 	}
--	i2c_write(0x70c2, 0x00);
+-	i2c_write(0x70c2, yuv420 ? 0x03 : 0x00);
 -	i2c_write(0x70fe, 0x02);
-+	hdmi_prog_write(&p, 0x70c2, 0x00);
++		hdmi_prog_write_data(&p, 0x70c4, (u8[]){0x08, 0x08}, 2);
++	hdmi_prog_write(&p, 0x70c2, yuv420 ? 0x03 : 0x00);
 +	hdmi_prog_write(&p, 0x70fe, 0x02);
  	/* Set color depth */
 -	i2c_write(0x70c3, yuv422 && bpc == 12 ? 0x02 : 0x00);
@@ -2061,7 +2095,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  /*
-@@ -1820,46 +1481,21 @@ static bool vrr_stock_setup(void)
+@@ -1937,54 +1594,31 @@ static bool vrr_stock_setup(void)
  	return vrr_flava3() && !setup_frl && !ps5_hdmi_vrr_range(&lo, &hi, &src);
  }
  
@@ -2106,6 +2140,20 @@ index 9b3b3b028..4f127ff8c 100755
 +	return hdmi_send_checked(&p);
  }
  
+-/* one mask write of one register (code, then a 2/3 command), as vrr_icc_write() */
+-static int vrr_icc_mask(u8 code, u16 reg, u8 value, u8 mask)
++/* a program that is one masked write */
++static int hdmi_mask_reg(u8 class, u16 reg, u8 value, u8 mask)
+ {
+-	const u8 b[] = { code, 13, 0, 1, 0x02, 9, 0x03, 1, 1, reg >> 8, reg & 0xff, value, mask };
++	struct hdmi_prog p;
+ 
+-	return vrr_icc(b, sizeof(b));
++	hdmi_prog_init(&p, class);
++	hdmi_prog_mask(&p, reg, value, mask);
++	return hdmi_send_checked(&p);
+ }
+ 
  /* the unmute the setup left to the follow block (same code as ps5_hdmi_set_video_mute) */
  static void vrr_follow_unmute(void)
  {
@@ -2115,7 +2163,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  static void vrr_follow_fn(struct work_struct *work)
-@@ -1869,8 +1505,8 @@ static void vrr_follow_fn(struct work_struct *work)
+@@ -1994,8 +1628,8 @@ static void vrr_follow_fn(struct work_struct *work)
  		{ 0x6224, 2, { 0x40, 0x0f } }, { 0x6c07, 1, { 0x80 } },
  	};
  	u8 spd[30] = { 0x83, 0x01, 0x08, 0, 0x1a, 0, 0, 0, 0, 0x07 };
@@ -2126,7 +2174,7 @@ index 9b3b3b028..4f127ff8c 100755
  	int gen = atomic_read(&vrr_follow_gen);
  
  	if (!READ_ONCE(vrr_follow))
-@@ -1881,24 +1517,19 @@ static void vrr_follow_fn(struct work_struct *work)
+@@ -2006,24 +1640,19 @@ static void vrr_follow_fn(struct work_struct *work)
  	for (i = 0; i < 12; i++)
  		sum += spd[i];
  	spd[3] = (256 - (sum & 0xff)) & 0xff;
@@ -2157,7 +2205,7 @@ index 9b3b3b028..4f127ff8c 100755
  	}
  	if (ret)
  		pr_warn("VRR: switching the HDMI chip over failed (%d)\n", ret);
-@@ -1970,6 +1601,7 @@ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
+@@ -2106,6 +1735,7 @@ static void setHdmiVideoConfigFlava3(const struct drm_display_mode *mode,
  
  static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt2020)
  {
@@ -2165,7 +2213,7 @@ index 9b3b3b028..4f127ff8c 100755
  	struct hdmi_drm_infoframe sdr;
  	u8 data[HDMI_INFOFRAME_SIZE(DRM)];
  	bool hdr = frame != NULL;
-@@ -1984,52 +1616,55 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
+@@ -2120,55 +1750,50 @@ static void setHdrConfigFlava3(const struct hdmi_drm_infoframe *frame, bool bt20
  	if (frame && hdmi_drm_infoframe_pack_only(frame, data, sizeof(data)) != sizeof(data))
  		return;
  
@@ -2199,6 +2247,13 @@ index 9b3b3b028..4f127ff8c 100755
  	bt2020_enabled = bt2020;
  }
  
+-static void flava3_audio_exec(int n)
+-{
+-	i2c_exec();
+-	flava3_audio[n].len = i2c_ctx.msg_hdr->length;
+-	memcpy(flava3_audio[n].buf, i2c_ctx.msg_buf, flava3_audio[n].len);
+-}
+-
  static void setHdmiAudioConfigBasic(int channels)
  {
 -	i2c_init(2);
@@ -2220,41 +2275,39 @@ index 9b3b3b028..4f127ff8c 100755
 -	i2c_mask(0x70ac, 0x01, 0x21);
 -	i2c_mask(0x70ab, 0x81, 0x89);
 -	i2c_mask(0x70a9, 0x08, 0x08);
--	i2c_exec();
-+	struct hdmi_prog p;
+-	flava3_audio_exec(0);
++	struct hdmi_prog *p = &flava3_audio[0];
 +
-+	hdmi_prog_init(&p, 2);
-+	hdmi_prog_begin_block(&p);
-+	hdmi_prog_write(&p, 0x62a0, 0x06);
-+	hdmi_prog_write(&p, 0x62a7, 0x13);
-+	hdmi_prog_write(&p, 0x62ac, 0x82);
-+	hdmi_prog_write(&p, 0x62cb, 0x02);
-+	hdmi_prog_write(&p, 0x62cb, 0x03);
-+	hdmi_prog_write(&p, 0x62cb, 0x00);
-+	hdmi_prog_write(&p, 0x70ad, 0x00);
-+	hdmi_prog_write(&p, 0x70af, 0x07);
-+	hdmi_prog_write(&p, 0x70a9, 0x5e);
-+	hdmi_prog_end_block(&p);
-+	hdmi_prog_mask(&p, 0x70af, 0x06, 0x06);
-+	hdmi_prog_mask(&p, 0x70b3, 0x02, 0x0f);
-+	hdmi_prog_mask(&p, 0x70ae, 0x80, 0xe0);
-+	hdmi_prog_mask(&p, 0x70ae, max(1, channels - 1), 0x07);
-+	hdmi_prog_mask(&p, 0x70ac, 0x01, 0x21);
-+	hdmi_prog_mask(&p, 0x70ab, 0x81, 0x89);
-+	hdmi_prog_mask(&p, 0x70a9, 0x08, 0x08);
-+	hdmi_send(&p);
++	hdmi_prog_init(p, 2);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x62a0, 0x06);
++	hdmi_prog_write(p, 0x62a7, 0x13);
++	hdmi_prog_write(p, 0x62ac, 0x82);
++	hdmi_prog_write(p, 0x62cb, 0x02);
++	hdmi_prog_write(p, 0x62cb, 0x03);
++	hdmi_prog_write(p, 0x62cb, 0x00);
++	hdmi_prog_write(p, 0x70ad, 0x00);
++	hdmi_prog_write(p, 0x70af, 0x07);
++	hdmi_prog_write(p, 0x70a9, 0x5e);
++	hdmi_prog_end_block(p);
++	hdmi_prog_mask(p, 0x70af, 0x06, 0x06);
++	hdmi_prog_mask(p, 0x70b3, 0x02, 0x0f);
++	hdmi_prog_mask(p, 0x70ae, 0x80, 0xe0);
++	hdmi_prog_mask(p, 0x70ae, max(1, channels - 1), 0x07);
++	hdmi_prog_mask(p, 0x70ac, 0x01, 0x21);
++	hdmi_prog_mask(p, 0x70ab, 0x81, 0x89);
++	hdmi_prog_mask(p, 0x70a9, 0x08, 0x08);
++	hdmi_send(p);
  }
+ 
+ /* CTA-861 channel allocation of the audio InfoFrame */
+@@ -2181,29 +1806,30 @@ static u8 hdmi_channel_allocation(int channels)
  
  static void setAudioConfigAdditional(int channels)
  {
-+	struct hdmi_prog p;
- 	u8 val = 0x00;
++	struct hdmi_prog *p = &flava3_audio[1];
+ 	u8 val = hdmi_channel_allocation(channels);
  
- 	switch (channels) {
-@@ -2040,27 +1675,27 @@ static void setAudioConfigAdditional(int channels)
- 	case 7: val = 0x11; break;
- 	case 8: val = 0x13; break;
- 	}
 -	i2c_init(2);
 -	i2c_mask(0x70b0, 0x00, 0xff);
 -	i2c_mask(0x70b1, 0x79, 0xff);
@@ -2275,32 +2328,32 @@ index 9b3b3b028..4f127ff8c 100755
 -	i2c_mask(0x7203, 0x10, 0x10);
 -	i2c_delay(30);
 -	i2c_write(0x70a8, 0xc0);
--	i2c_exec();
-+	hdmi_prog_init(&p, 2);
-+	hdmi_prog_mask(&p, 0x70b0, 0x00, 0xff);
-+	hdmi_prog_mask(&p, 0x70b1, 0x79, 0xff);
-+	hdmi_prog_mask(&p, 0x70b2, 0x00, 0xff);
-+	hdmi_prog_mask(&p, 0x70b3, 0x02, 0xff);
-+	hdmi_prog_mask(&p, 0x70b4, 0x0b, 0x0f);
-+	hdmi_prog_mask(&p, 0x70b5, 0x00, 0xff);
-+	hdmi_prog_mask(&p, 0x70b6, 0x00, 0xff);
-+	hdmi_prog_begin_block(&p);
-+	hdmi_prog_write(&p, 0x10e7, 0xff);
-+	hdmi_prog_write(&p, 0x7011, 0xa2);
-+	hdmi_prog_end_block(&p);
-+	hdmi_prog_wait_set(&p, 0x10e7, 0xa2);
-+	hdmi_prog_mask(&p, 0x7267, val, 0xff);
-+	hdmi_prog_write(&p, 0x7204, 0x10);
-+	hdmi_prog_wait_clear(&p, 0x7204, 0x10);
-+	hdmi_prog_write(&p, 0x10e7, 0xff);
-+	hdmi_prog_mask(&p, 0x7203, 0x10, 0x10);
-+	hdmi_prog_delay(&p, 30);
-+	hdmi_prog_write(&p, 0x70a8, 0xc0);
-+	hdmi_send(&p);
+-	flava3_audio_exec(1);
++	hdmi_prog_init(p, 2);
++	hdmi_prog_mask(p, 0x70b0, 0x00, 0xff);
++	hdmi_prog_mask(p, 0x70b1, 0x79, 0xff);
++	hdmi_prog_mask(p, 0x70b2, 0x00, 0xff);
++	hdmi_prog_mask(p, 0x70b3, 0x02, 0xff);
++	hdmi_prog_mask(p, 0x70b4, 0x0b, 0x0f);
++	hdmi_prog_mask(p, 0x70b5, 0x00, 0xff);
++	hdmi_prog_mask(p, 0x70b6, 0x00, 0xff);
++	hdmi_prog_begin_block(p);
++	hdmi_prog_write(p, 0x10e7, 0xff);
++	hdmi_prog_write(p, 0x7011, 0xa2);
++	hdmi_prog_end_block(p);
++	hdmi_prog_wait_set(p, 0x10e7, 0xa2);
++	hdmi_prog_mask(p, 0x7267, val, 0xff);
++	hdmi_prog_write(p, 0x7204, 0x10);
++	hdmi_prog_wait_clear(p, 0x7204, 0x10);
++	hdmi_prog_write(p, 0x10e7, 0xff);
++	hdmi_prog_mask(p, 0x7203, 0x10, 0x10);
++	hdmi_prog_delay(p, 30);
++	hdmi_prog_write(p, 0x70a8, 0xc0);
++	hdmi_send(p);
  }
  
  static void sceHdmiSetAudioConfigFlava3(int channels)
-@@ -2072,32 +1707,34 @@ static void sceHdmiSetAudioConfigFlava3(int channels)
+@@ -2216,32 +1842,34 @@ static void sceHdmiSetAudioConfigFlava3(int channels)
  /* Status bits 4 and 6 of 0x00f3 each ask for a reset, as the PS5 OS does it. */
  static void initVerdeStatus(u8 status)
  {
@@ -2358,7 +2411,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  /* The base block's range limits descriptor: its max pixel clock in kHz, 0 without one */
-@@ -2121,58 +1758,64 @@ static void initVerde(void)
+@@ -2265,28 +1893,32 @@ static void initVerde(void)
  
  static void linkConfigVerde(const struct drm_display_mode *mode)
  {
@@ -2402,6 +2455,22 @@ index 9b3b3b028..4f127ff8c 100755
 +	hdmi_prog_wait_set(&p, 0x4001, 0x02);
 +	hdmi_prog_write_2_1(&p, 0x11, 0x01);
 +	return hdmi_send(&p);
+ }
+ 
+ /*
+@@ -2301,43 +1933,45 @@ MODULE_PARM_DESC(audio_channels, "PS5: audio channels the HDMI chip is set up fo
+ static int verde_channels = 2;
+ 
+ /* Audio InfoFrame: version, length, checksum, channel count, two unused, channel allocation */
+-static void verde_queue_audio_infoframe(void)
++static void verde_queue_audio_infoframe(struct hdmi_prog *p)
+ {
+ 	u8 frame[8] = { 0x01, 0x0a, 0x00, verde_channels - 1, 0x00, 0x00,
+ 			hdmi_channel_allocation(verde_channels), 0x00 };
+ 
+ 	frame[2] = -(HDMI_INFOFRAME_TYPE_AUDIO + frame[0] + frame[1] + frame[3] + frame[6]);
+-	i2c_write_data(0x307a, frame, sizeof(frame));
++	hdmi_prog_write_data(p, 0x307a, frame, sizeof(frame));
  }
  
  /* the audio clock block of the TMDS setup and of the FRL output sequence, queued into the running message */
@@ -2459,7 +2528,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  /*
-@@ -2254,6 +1897,7 @@ static void verde_depth(u8 out[9], unsigned int bpc, u8 format, bool frl)
+@@ -2419,6 +2053,7 @@ static void verde_depth(u8 out[9], unsigned int bpc, u8 format, bool frl)
   */
  static void verde_if_update(void)
  {
@@ -2467,7 +2536,7 @@ index 9b3b3b028..4f127ff8c 100755
  	const struct hdmi_drm_infoframe *frame = NULL;
  	struct hdmi_drm_infoframe sdr;
  	u8 drm[HDMI_INFOFRAME_SIZE(DRM)];
-@@ -2279,18 +1923,18 @@ static void verde_if_update(void)
+@@ -2444,18 +2079,18 @@ static void verde_if_update(void)
  	    (!send_drm || !memcmp(drm, verde_if.drm, sizeof(drm))))
  		return;
  
@@ -2497,8 +2566,28 @@ index 9b3b3b028..4f127ff8c 100755
  
  	memcpy(verde_if.avi, avi, sizeof(avi));
  	verde_if.drm_sent = send_drm;
-@@ -2324,13 +1968,13 @@ static const u8 verde_spd[28] = {
+@@ -2489,30 +2124,30 @@ static const u8 verde_spd[28] = {
  };
+ 
+ /* The SPD InfoFrame: Sony's, or AMD's FreeSync one while VRR runs on a sink without HDMI VRR. */
+-static void verde_queue_spd(bool vrr)
++static void verde_queue_spd(struct hdmi_prog *p, bool vrr)
+ {
+ 	u8 spd[sizeof(verde_spd)] = { 0x01, 0x08, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x07 };
+ 	const char *src;
+ 	int lo, hi;
+ 
+ 	if (!vrr || READ_ONCE(sink_hf_vrr) || verde_vrr_range(&lo, &hi, &src)) {
+-		i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
++		hdmi_prog_write_data(p, 0x31d0, verde_spd, sizeof(verde_spd));
+ 		return;
+ 	}
+ 	spd[9] = lo;
+ 	spd[10] = hi;
+ 	spd[2] = -(HDMI_INFOFRAME_TYPE_SPD + spd[0] + spd[1] + spd[3] + spd[8] + lo + hi);
+-	i2c_write_data(0x31d0, spd, sizeof(spd));
++	hdmi_prog_write_data(p, 0x31d0, spd, sizeof(spd));
+ }
  
  /* VRR registers of the TMDS setup (frl false, refresh from the mode) and of the FRL packet sequence (frl true). */
 -static void queueVerdeVrr(unsigned int refresh, bool frl)
@@ -2515,7 +2604,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  /* RGB deeper than 8 bpc goes out only with verde_deep_colour; 4:2:2 has its own depth (0x3033 stays zero). */
-@@ -2346,6 +1990,7 @@ static bool verde_deep(unsigned int bpc, u8 format)
+@@ -2528,6 +2163,7 @@ static bool verde_deep(unsigned int bpc, u8 format)
   */
  static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, unsigned int bpc, u8 format, bool vrr)
  {
@@ -2523,26 +2612,26 @@ index 9b3b3b028..4f127ff8c 100755
  	u8 vic = drm_match_cea_mode(mode);
  	bool infoframes = READ_ONCE(verde_infoframes) || format != PS5_HDMI_RGB;
  	unsigned int rgb = READ_ONCE(rgb_range);
-@@ -2367,35 +2012,35 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
+@@ -2549,35 +2185,35 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
  	verde_if.drm_sent = false;
  	mutex_unlock(&verde_if_lock);
  
 -	i2c_init(0);
 -	i2c_begin_block();
 -	i2c_write_data(0x3058, avi, sizeof(avi));
--	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
+-	verde_queue_spd(vrr);
 -	i2c_end_block();
 -	i2c_begin_block();
 -	i2c_write_data(0x3033, depth, sizeof(depth));
--	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
+-	verde_queue_audio_infoframe();
 +	hdmi_prog_init(&p, 0);
 +	hdmi_prog_begin_block(&p);
 +	hdmi_prog_write_data(&p, 0x3058, avi, sizeof(avi));
-+	hdmi_prog_write_data(&p, 0x31d0, verde_spd, sizeof(verde_spd));
++	verde_queue_spd(&p, vrr);
 +	hdmi_prog_end_block(&p);
 +	hdmi_prog_begin_block(&p);
 +	hdmi_prog_write_data(&p, 0x3033, depth, sizeof(depth));
-+	hdmi_prog_write_data(&p, 0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
++	verde_queue_audio_infoframe(&p);
  	if (vrr)
 -		queueVerdeVrr(min(drm_mode_vrefresh(mode), 255), false);
 -	i2c_write_data(0x3000, packets, sizeof(packets));
@@ -2586,7 +2675,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  /*
-@@ -2403,41 +2048,26 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
+@@ -2585,41 +2221,26 @@ static int setHdmiBasicVideoConfigVerde(const struct drm_display_mode *mode, uns
   * sequences are registered with the firmware, which runs them once the link is trained.
   */
  
@@ -2645,7 +2734,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  /*
-@@ -2448,37 +2078,40 @@ static int verde_frl_output_sequence(bool vrr)
+@@ -2630,37 +2251,40 @@ static int verde_frl_output_sequence(bool vrr)
   */
  static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 range, bool vrr)
  {
@@ -2661,19 +2750,19 @@ index 9b3b3b028..4f127ff8c 100755
 -	i2c_init(0);
 -	i2c_begin_block();
 -	i2c_write_data(0x3058, avi, sizeof(avi));
--	i2c_write_data(0x31d0, (u8 *)verde_spd, sizeof(verde_spd));
+-	verde_queue_spd(vrr);
 -	i2c_end_block();
 -	i2c_begin_block();
 -	i2c_write_data(0x3033, depth, sizeof(depth));
--	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
+-	verde_queue_audio_infoframe();
 +	hdmi_prog_init(&p, 0);
 +	hdmi_prog_begin_block(&p);
 +	hdmi_prog_write_data(&p, 0x3058, avi, sizeof(avi));
-+	hdmi_prog_write_data(&p, 0x31d0, verde_spd, sizeof(verde_spd));
++	verde_queue_spd(&p, vrr);
 +	hdmi_prog_end_block(&p);
 +	hdmi_prog_begin_block(&p);
 +	hdmi_prog_write_data(&p, 0x3033, depth, sizeof(depth));
-+	hdmi_prog_write_data(&p, 0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
++	verde_queue_audio_infoframe(&p);
  	if (vrr)
 -		queueVerdeVrr(0, true);
 -	i2c_write_data(0x3000, packets, sizeof(packets));
@@ -2707,7 +2796,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  /*
-@@ -2490,6 +2123,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
+@@ -2672,6 +2296,7 @@ static int verde_frl_packet_sequence(u8 vic, u8 format, unsigned int bpc, u8 ran
   */
  static int verde_frl_setup(const struct drm_display_mode *mode, unsigned int bpc, u8 format, bool vrr)
  {
@@ -2715,7 +2804,7 @@ index 9b3b3b028..4f127ff8c 100755
  	u8 vic = drm_match_cea_mode(mode), status = 0, avi[18];
  	unsigned int rgb = READ_ONCE(rgb_range);
  	u8 range = rgb <= 2 ? rgb : 0;	/* as FLAVA3: anything else is default */
-@@ -2513,10 +2147,10 @@ static int verde_frl_setup(const struct drm_display_mode *mode, unsigned int bpc
+@@ -2695,10 +2320,10 @@ static int verde_frl_setup(const struct drm_display_mode *mode, unsigned int bpc
  	ret = configDpLinkTrainingVerde(vrr);
  	if (ret)
  		goto fail;
@@ -2730,10 +2819,13 @@ index 9b3b3b028..4f127ff8c 100755
  	if (ret)
  		goto fail;
  
-@@ -2618,33 +2252,35 @@ static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode, unsigne
+@@ -2800,34 +2425,36 @@ static void setHdmiVideoConfigVerde(const struct drm_display_mode *mode, unsigne
  
  static void setAudioConfigForVerde(int channels)
  {
++	struct hdmi_prog p;
++
+ 	verde_channels = channels;
 -	i2c_init(2);
 -	i2c_waitclear(0x102, 0x80);
 -	i2c_cmd_2_1(0xf1, 0x01);
@@ -2754,15 +2846,13 @@ index 9b3b3b028..4f127ff8c 100755
 -	i2c_waitclear(0x108, 0x10);
 -	i2c_mask(0x108, 0x10, 0x10);
 -	i2c_waitclear(0x108, 0x10);
--	i2c_write_data(0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
+-	verde_queue_audio_infoframe();
 -	i2c_mask(0x3000, 0x40, 0xc0);
 -	i2c_mask(0x3005, 0x80, 0xc0);
 -	i2c_cmd_2_1(0x300a, 0x01);
 -	i2c_waitset(0x13, 0x80);
 -	i2c_cmd_2_1(0x13, 0x80);
 -	i2c_exec();
-+	struct hdmi_prog p;
-+
 +	hdmi_prog_init(&p, 2);
 +	hdmi_prog_wait_clear(&p, 0x102, 0x80);
 +	hdmi_prog_write_2_1(&p, 0xf1, 0x01);
@@ -2783,7 +2873,7 @@ index 9b3b3b028..4f127ff8c 100755
 +	hdmi_prog_wait_clear(&p, 0x108, 0x10);
 +	hdmi_prog_mask(&p, 0x108, 0x10, 0x10);
 +	hdmi_prog_wait_clear(&p, 0x108, 0x10);
-+	hdmi_prog_write_data(&p, 0x307a, (u8[]){0x01, 0x0a, 0x70, 0x01, 0x00, 0x00, 0x00, 0x00}, 8);
++	verde_queue_audio_infoframe(&p);
 +	hdmi_prog_mask(&p, 0x3000, 0x40, 0xc0);
 +	hdmi_prog_mask(&p, 0x3005, 0x80, 0xc0);
 +	hdmi_prog_write_2_1(&p, 0x300a, 0x01);
@@ -2793,7 +2883,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  
  static void sceHdmiSetAudioConfigVerde(int channels)
-@@ -2705,6 +2341,8 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
+@@ -2888,6 +2515,8 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_hdr_config);
  
  void ps5_hdmi_set_video_mute(int mute)
  {
@@ -2802,7 +2892,7 @@ index 9b3b3b028..4f127ff8c 100755
  	/* A modeset begins: the link a 4K120 check was started for is taken down, with or without a setup after it. */
  	if (mute == 1) {
  		cancel_delayed_work(&frl_check_work);
-@@ -2717,13 +2355,13 @@ void ps5_hdmi_set_video_mute(int mute)
+@@ -2900,13 +2529,13 @@ void ps5_hdmi_set_video_mute(int mute)
  		return;
  	if (mute == 1 && hdmi_ic_type != HDMI_IC_TYPE_FLAVA3)
  		verde_frl_check_cancel();
@@ -2820,7 +2910,29 @@ index 9b3b3b028..4f127ff8c 100755
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_set_video_mute);
  
-@@ -2750,27 +2388,21 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_config);
+@@ -2926,17 +2555,14 @@ void ps5_hdmi_set_audio_config(int channels)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_config);
+ 
+-/*
+- * The count and allocation alone, for the running output, without the shared i2c_ctx: a mode set on
+- * another thread may be filling it.
+- */
++/* The count and allocation alone, for the running output. */
+ static int flava3_send_channels(void)
+ {
+ 	if (audio_channels >= 0)
+ 		return 0;
+-	return vrr_icc_mask(0x02, 0x70ae, stream_channels - 1, 0x07) ?:
+-	       vrr_icc_mask(0x02, 0x7267, hdmi_channel_allocation(stream_channels), 0xff) ?:
+-	       vrr_icc_write(0x02, 0x7204, (u8[]){ 0x10 }, 1);
++	return hdmi_mask_reg(0x02, 0x70ae, stream_channels - 1, 0x07) ?:
++	       hdmi_mask_reg(0x02, 0x7267, hdmi_channel_allocation(stream_channels), 0xff) ?:
++	       hdmi_write_reg(0x02, 0x7204, (u8[]){ 0x10 }, 1);
+ }
+ 
+ /* From the HDA driver when a stream is prepared. */
+@@ -2959,13 +2585,15 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_stream_channels);
  
  void ps5_hdmi_set_audio_mute(int mute)
  {
@@ -2840,27 +2952,8 @@ index 9b3b3b028..4f127ff8c 100755
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_set_audio_mute);
  
- /* Longer than the 3.2 s an HDCP failure takes to show after an output start (rmux's base driver: 5 s). */
- #define HDCP_ABORT_MS	5000
- 
--/* one mask write of one register (code, then a 2/3 command), as vrr_icc_write() */
--static int vrr_icc_mask(u8 code, u16 reg, u8 value, u8 mask)
--{
--	const u8 b[] = { code, 13, 0, 1, 0x02, 9, 0x03, 1, 1, reg >> 8, reg & 0xff, value, mask };
--
--	return vrr_icc(b, sizeof(b));
--}
--
- /* FLAVA3 event 0x04 shortly after an output start: see flava3_hdcp. */
- static void flava3_hdcp_failed(void)
- {
-@@ -2778,14 +2410,16 @@ static void flava3_hdcp_failed(void)
- 	s64 ms = ktime_ms_delta(ktime_get(), started);
- 	bool follow = READ_ONCE(vrr_follow_pending);
- 	int ret, video = 0, audio;
-+	struct hdmi_prog p;
- 
- 	if (READ_ONCE(flava3_hdcp) < 0 || !started || ms >= HDCP_ABORT_MS)
+@@ -2983,10 +2611,9 @@ static void flava3_hdcp_failed(void)
+ 	if (flava3_hdcp_mode() < 0 || !started || ms >= HDCP_ABORT_MS)
  		return;
  	ret = stopHdcpHw();
 -	/* not through the shared i2c_ctx: a mode set on another thread may be filling it */
@@ -2868,13 +2961,11 @@ index 9b3b3b028..4f127ff8c 100755
 -		video = vrr_icc_write(0x04, 0x705f, (u8[]){ 0x00 }, 1);
 -	audio = vrr_icc_mask(0x04, 0x70a8, 0x00, 0x04);
 +		video = hdmi_write_reg(0x04, 0x705f, (u8[]){ 0x00 }, 1);
-+	hdmi_prog_init(&p, 4);
-+	hdmi_prog_mask(&p, FLAVA3_REG_AUDIO_MUTE, 0x00, 0x04);
-+	audio = hdmi_send_checked(&p);
++	audio = hdmi_mask_reg(0x04, FLAVA3_REG_AUDIO_MUTE, 0x00, 0x04);
  	/* each step's result: a console reported this recovery and stayed black (#97) */
  	pr_info("flava3: event 0x04 %lld ms after the output start: HDCP stop %d, picture unmute %s%d, sound unmute %d\n",
  		ms, ret, follow ? "left to the VRR block, " : "", video, audio);
-@@ -2793,11 +2427,14 @@ static void flava3_hdcp_failed(void)
+@@ -2994,11 +2621,14 @@ static void flava3_hdcp_failed(void)
  
  void ps5_hdmi_output_mode(void)
  {
@@ -2894,7 +2985,7 @@ index 9b3b3b028..4f127ff8c 100755
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_output_mode);
  
-@@ -2810,12 +2447,9 @@ int ps5_hdmi_get_configuration(void)
+@@ -3011,12 +2641,9 @@ int ps5_hdmi_get_configuration(void)
  	msg = icc_msg_init(buf, ICC_SERVICE_ID_GENERAL, ICC_CMD_GENERAL_HDMI_CONFIG_GET, 1);
  	msg->data[0] = 0x10;
  

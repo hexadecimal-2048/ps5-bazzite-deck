@@ -106,4 +106,16 @@
 70-connectivity/ps5-bluetooth-contract.patch           # GameOS Bluetooth module values in <linux/ps5/bluetooth.h>, no code change (DEC-BT)
 70-connectivity/ps5-bluetooth-page-scan.patch          # the adapter always listens for a controller, as GameOS does (ps5_page_scan=0 off)
 70-connectivity/ps5-bluetooth-start.patch              # an event that arrives while btusb opens no longer ends reception: no more HCI Reset timeout at boot (WP-BT-CORE stage 1)
+60-display/ps5-edid-extension-count.patch              # every EDID block is read when the count is in the HF-EEODB: VRR on some HDMI 2.1 TVs (#226)
+60-display/ps5-flava3-hdcp-auto.patch                  # HDCP mode 2 on old system software: picture on 4.03 and 4.50 (#189)
+60-display/ps5-usbc-dp-devices.patch                   # five more PD vendors and usbc_dp.extra_device= for the USB-C display output (#251)
+60-display/ps5-no-rgba8888.patch                       # no plane offers a format amdgpu_dm cannot scan out
+60-display/ps5-flava3-frl-yuv420.patch                 # hdmi.frl_yuv420=1: 4K120 as YCbCr 4:2:0 on FRL rate 3 displays, off by default (#238)
+60-display/ps5-verde-audio-infoframe.patch              # VERDE: hdmi.audio_channels reaches the audio InfoFrame, for 5.1 and 7.1 LPCM (#132)
+60-display/ps5-flava3-frl-audio.patch                   # FLAVA3: 5.1 and 7.1 LPCM at 4K120, the audio setup again once the FRL link is up
+60-display/ps5-stale-cursor.patch                       # the desktop's cursor no longer stays on as a coloured block in Game Mode (#201)
+60-display/ps5-flava3-vrr-after-link.patch              # VRR at 4K120 switched on once the FRL link is up (#147); hdmi.vrr_after_link=0: 250 ms after the setup
+70-connectivity/ps5-pro-bluetooth.patch                 # the Pro starts its Bluetooth module as in v3.5.16: poller on, default page scan; an all-ones USB calibration is no longer fatal
+60-display/ps5-verde-freesync.patch                     # VERDE: hdmi.verde_freesync=1, VRR on displays with only a FreeSync range, off by default
+60-display/ps5-flava3-surround.patch                    # FLAVA3: 5.1 and 7.1 LPCM without an option, the chip follows the stream's channels (#132)
 60-display/ps5-hdmi-commands.patch                     # HDMI programs built per caller instead of in one shared buffer, every EMC answer checked and refusals logged, no empty VERDE program (WP-HDMI-CORE stage 1)

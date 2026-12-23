@@ -1,0 +1,10 @@
+[Unit]
+Description=Disconnect a controller that sends nothing after a wake
+After=suspend.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ps5-bt-wake
+
+[Install]
+WantedBy=suspend.target

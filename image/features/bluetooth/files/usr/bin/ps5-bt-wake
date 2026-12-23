@@ -1,0 +1,20 @@
+#!/bin/bash
+# After a wake: disconnects a DualSense that is connected but sends nothing, so that the next press of PS brings it back.
+set -u
+silent=
+for _ in 1 2 3 4 5; do
+    sleep 2
+    now=
+    for d in "${PS5_ROOT:-}"/sys/bus/hid/drivers/playstation/0005:*; do
+        h=$(ls "$d/hidraw" 2>/dev/null) || continue
+        [ -n "$(timeout 2 head -c 1 "${PS5_ROOT:-}/dev/$h")" ] && continue
+        m=$(sed -n 's/^HID_UNIQ=//p' "$d/uevent")
+        now="$now $m"
+        case "$silent " in *" $m "*)
+            echo "a controller is connected but sends nothing: disconnecting it, press PS again"
+            timeout 5 bluetoothctl disconnect "$m" >/dev/null ;;
+        esac
+    done
+    silent=$now
+done
+exit 0
