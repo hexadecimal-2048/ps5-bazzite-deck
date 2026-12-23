@@ -21,9 +21,10 @@ that arrives when amdgpu has the picture up already, so it does not re-arm
 the output. A later announcement does, as before.
 
 Replugging the display five times within two minutes left it black, because
-the limit on re-arms counted each of them. A display that was gone for a
-second or more now starts from 0, with 12 in two minutes as the outer limit
-for one that keeps dropping out by itself.
+the limit on re-arms counted each of them. The chip reports an unplug, and the
+output needs a re-arm after every one, so the count starts from 0 there. A
+display that keeps dropping out by itself gets 12 in two minutes; after that
+the re-arm waits until there is room.
 
 hdmi.lifecycle=0 leaves the chip alone at power-off and sleep, as before.
 
@@ -235,7 +236,7 @@ index bd61c225c..160fe9dc2 100644
  };
  
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 9a5cf8678..e2fa936d3 100755
+index 9a5cf8678..9737a4571 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -249,6 +249,21 @@ static int hdmi_send_from(struct hdmi_prog *p, const char *name)
@@ -285,7 +286,7 @@ index 9a5cf8678..e2fa936d3 100755
 +MODULE_PARM_DESC(lifecycle, "Stop the HDMI chip at power-off and sleep and set it up again at wake, as the PS5's system does (default 1)");
 +
 +static void hdmi_store_unplugged(void)
-+{
+ {
 +	struct hdmi_prog p;
 +
 +	if (hdmi_ic_type != HDMI_IC_TYPE_FLAVA3) {
@@ -300,7 +301,7 @@ index 9a5cf8678..e2fa936d3 100755
 +}
 +
 +static void flava3_store_wait_power_on(void)
- {
++{
 +	static int revision = -1;
 +	struct hdmi_prog p;
 +	u8 val = 0;
@@ -361,24 +362,25 @@ index 9a5cf8678..e2fa936d3 100755
  /*
   * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
   * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
-@@ -3178,8 +3222,15 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_cec_handler);
+@@ -3178,8 +3222,16 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_cec_handler);
   */
  #define REARM_SETTLE_MS	300	/* quiet time after the last EDID announce */
  #define REARM_QUIET_MS	5000	/* no console re-arm this soon after a mode setup: it blocks a session switch */
 -#define REARM_MAX	4	/* re-arms per REARM_WINDOW_S */
-+#define REARM_MAX	4	/* re-arms per REARM_WINDOW_S without a real unplug between them */
-+#define REARM_MAX_ALL	12	/* the same, whatever happened between them */
- #define REARM_WINDOW_S	120
 +/*
-+ * A display gone this long was unplugged by hand (or switched off): its re-arms
-+ * start from 0. One that drops its hotplug line because of a re-arm is back
-+ * sooner; REARM_MAX_ALL bounds those that are not.
++ * A display that only announces itself again may still have its picture: no more
++ * than REARM_MAX re-arms. After an unplug, however short, there is no picture
++ * without one: the count starts from 0, and past REARM_MAX_ALL (a display that
++ * keeps dropping out by itself) the re-arm waits instead of being skipped.
 + */
-+#define REARM_UNPLUG_MS	1000
++#define REARM_MAX	4	/* re-arms per REARM_WINDOW_S since the last unplug */
++#define REARM_MAX_ALL	12	/* re-arms per REARM_WINDOW_S */
+ #define REARM_WINDOW_S	120
++#define REARM_RETRY_MS	10000
  
  /* exported by drm, declared in drm's private drm_internal.h */
  bool drm_master_internal_acquire(struct drm_device *dev);
-@@ -3187,7 +3238,7 @@ void drm_master_internal_release(struct drm_device *dev);
+@@ -3187,7 +3239,7 @@ void drm_master_internal_release(struct drm_device *dev);
  
  static DEFINE_MUTEX(rearm_dev_lock);
  static struct drm_device *rearm_dev;
@@ -387,7 +389,7 @@ index 9a5cf8678..e2fa936d3 100755
  static unsigned int rearm_count;
  static void rearm_work_fn(struct work_struct *work);
  static DECLARE_DELAYED_WORK(rearm_work, rearm_work_fn);
-@@ -3289,17 +3340,21 @@ static int rearm_output(struct drm_device *dev)
+@@ -3289,17 +3341,26 @@ static int rearm_output(struct drm_device *dev)
  static void rearm_work_fn(struct work_struct *work)
  {
  	ktime_t now = ktime_get();
@@ -406,15 +408,19 @@ index 9a5cf8678..e2fa936d3 100755
 +		all++;
 +		if (ktime_after(rearm_hist[i], READ_ONCE(rearm_replugged)))
  			recent++;
--	if (recent >= REARM_MAX) {
--		pr_warn("re-arm: %u in the last %us, skipping\n", recent, REARM_WINDOW_S);
 +	}
-+	if (recent >= REARM_MAX || all >= REARM_MAX_ALL) {
++	if (!recent && all >= REARM_MAX_ALL) {
++		pr_warn_ratelimited("re-arm: %u in the last %us, waiting\n", all, REARM_WINDOW_S);
++		queue_delayed_work(system_dfl_wq, &rearm_work, msecs_to_jiffies(REARM_RETRY_MS));
++		goto unlock;
++	}
+ 	if (recent >= REARM_MAX) {
+-		pr_warn("re-arm: %u in the last %us, skipping\n", recent, REARM_WINDOW_S);
 +		pr_warn("re-arm: %u in the last %us, skipping\n", all, REARM_WINDOW_S);
  		goto unlock;
  	}
  	rearm_hist[rearm_count % ARRAY_SIZE(rearm_hist)] = now;
-@@ -3402,10 +3457,44 @@ static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
+@@ -3402,10 +3463,42 @@ static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
  	return edid;
  }
  
@@ -429,8 +435,6 @@ index 9a5cf8678..e2fa936d3 100755
 +		return;
 +	ms = ktime_ms_delta(ktime_get(), unplugged_at);
 +	unplugged_at = 0;
-+	if (ms < REARM_UNPLUG_MS)
-+		return;
 +	WRITE_ONCE(rearm_replugged, ktime_get());
 +	pr_info("display back after %lld ms\n", ms);
 +}
@@ -460,7 +464,7 @@ index 9a5cf8678..e2fa936d3 100755
  
  	/* PR #57: validate the ICC message before touching its payload */
  	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
-@@ -3461,6 +3550,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3461,6 +3554,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			ps5_vrr_save_edid(msg);
  			pr_info("got real edid\n");
  			ps5_hdmi_output_mode();
@@ -469,7 +473,7 @@ index 9a5cf8678..e2fa936d3 100755
  
  			/* Same sink re-announcing: re-arm. A different one is set up by the hotplug and the compositor. */
  			crc = crc32_le(~0, &msg->data[4], length);
-@@ -3492,6 +3583,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3492,6 +3587,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			if (other && !same_tv) {
  				cancel_delayed_work(&rearm_work);
  				pr_info("different display, re-arm skipped\n");
@@ -478,15 +482,16 @@ index 9a5cf8678..e2fa936d3 100755
  			} else if (verde_hotplug_limited(!other && !first)) {
  				cancel_delayed_work(&rearm_work);
  			} else {
-@@ -3504,6 +3597,7 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3504,6 +3601,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  		} else if (msg->data[1] == 0x01) {
  			/* unplug: a replug of the same TV may re-arm again, as upstream */
  			verde_same_edids = 0;
-+			unplugged_at = ktime_get();
++			if (!unplugged_at)
++				unplugged_at = ktime_get();
  			WRITE_ONCE(flava3_started, 0);
  		} else if (msg->data[1] == 0x03 ||
  			   (msg->data[1] == 0x04 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)) {
-@@ -3545,6 +3639,79 @@ int ps5_hdmi_link_consumer(struct device *consumer)
+@@ -3545,6 +3644,79 @@ int ps5_hdmi_link_consumer(struct device *consumer)
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_link_consumer);
  
@@ -566,7 +571,7 @@ index 9a5cf8678..e2fa936d3 100755
  /* SPCIE adds the child once ICC is up: set the chip up, as the console does at boot. */
  static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
  {
-@@ -3557,7 +3724,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
+@@ -3557,7 +3729,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
  	WRITE_ONCE(hdmi_icc, icc);
  
  	ps5_hdmi_get_configuration();
@@ -575,7 +580,7 @@ index 9a5cf8678..e2fa936d3 100755
  	ps5_hdmi_init_video_config();
  
  	mutex_lock(&hdmi_dev_lock);
-@@ -3576,7 +3743,9 @@ MODULE_DEVICE_TABLE(auxiliary, ps5_hdmi_ids);
+@@ -3576,7 +3748,9 @@ MODULE_DEVICE_TABLE(auxiliary, ps5_hdmi_ids);
  static struct auxiliary_driver ps5_hdmi_driver = {
  	.name = "hdmi",
  	.probe = ps5_hdmi_probe,
