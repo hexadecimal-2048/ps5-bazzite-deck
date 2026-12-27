@@ -236,7 +236,7 @@ index bd61c225c..160fe9dc2 100644
  };
  
 diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
-index 9a5cf8678..9737a4571 100755
+index 8fb05fe39..0ed528f75 100755
 --- a/drivers/ps5/hdmi.c
 +++ b/drivers/ps5/hdmi.c
 @@ -249,6 +249,21 @@ static int hdmi_send_from(struct hdmi_prog *p, const char *name)
@@ -340,7 +340,7 @@ index 9a5cf8678..9737a4571 100755
  
  static void sceDisableEncode(void)
  {
-@@ -880,21 +939,6 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
+@@ -896,21 +955,6 @@ static void frl_note_edid(u8 byte0, const u8 *e, int len)
  	WRITE_ONCE(frl_edid_ok, ok);
  }
  
@@ -362,7 +362,7 @@ index 9a5cf8678..9737a4571 100755
  /*
   * FLAVA3's last audio setup, as sent. Over FRL the link is up only seconds after it, and the chip
   * latches an InfoFrame only with a running output, so 5.1 and 7.1 stayed stereo at 4K120: the check
-@@ -3178,8 +3222,16 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_cec_handler);
+@@ -3242,8 +3286,16 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_set_cec_handler);
   */
  #define REARM_SETTLE_MS	300	/* quiet time after the last EDID announce */
  #define REARM_QUIET_MS	5000	/* no console re-arm this soon after a mode setup: it blocks a session switch */
@@ -380,7 +380,7 @@ index 9a5cf8678..9737a4571 100755
  
  /* exported by drm, declared in drm's private drm_internal.h */
  bool drm_master_internal_acquire(struct drm_device *dev);
-@@ -3187,7 +3239,7 @@ void drm_master_internal_release(struct drm_device *dev);
+@@ -3251,7 +3303,7 @@ void drm_master_internal_release(struct drm_device *dev);
  
  static DEFINE_MUTEX(rearm_dev_lock);
  static struct drm_device *rearm_dev;
@@ -389,7 +389,7 @@ index 9a5cf8678..9737a4571 100755
  static unsigned int rearm_count;
  static void rearm_work_fn(struct work_struct *work);
  static DECLARE_DELAYED_WORK(rearm_work, rearm_work_fn);
-@@ -3289,17 +3341,26 @@ static int rearm_output(struct drm_device *dev)
+@@ -3353,17 +3405,26 @@ static int rearm_output(struct drm_device *dev)
  static void rearm_work_fn(struct work_struct *work)
  {
  	ktime_t now = ktime_get();
@@ -420,7 +420,7 @@ index 9a5cf8678..9737a4571 100755
  		goto unlock;
  	}
  	rearm_hist[rearm_count % ARRAY_SIZE(rearm_hist)] = now;
-@@ -3402,10 +3463,42 @@ static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
+@@ -3466,10 +3527,42 @@ static const struct drm_edid *verde_edid_without_hdr(const u8 *raw, size_t size)
  	return edid;
  }
  
@@ -464,7 +464,7 @@ index 9a5cf8678..9737a4571 100755
  
  	/* PR #57: validate the ICC message before touching its payload */
  	if (msg->length < sizeof(*msg) + 4 || msg->length > ICC_MSG_MAX_SIZE)
-@@ -3461,6 +3554,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3526,6 +3619,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			ps5_vrr_save_edid(msg);
  			pr_info("got real edid\n");
  			ps5_hdmi_output_mode();
@@ -473,7 +473,7 @@ index 9a5cf8678..9737a4571 100755
  
  			/* Same sink re-announcing: re-arm. A different one is set up by the hotplug and the compositor. */
  			crc = crc32_le(~0, &msg->data[4], length);
-@@ -3492,6 +3587,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
+@@ -3557,6 +3652,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			if (other && !same_tv) {
  				cancel_delayed_work(&rearm_work);
  				pr_info("different display, re-arm skipped\n");
@@ -482,16 +482,16 @@ index 9a5cf8678..9737a4571 100755
  			} else if (verde_hotplug_limited(!other && !first)) {
  				cancel_delayed_work(&rearm_work);
  			} else {
-@@ -3504,6 +3601,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
- 		} else if (msg->data[1] == 0x01) {
+@@ -3570,6 +3667,8 @@ static void ps5_hdmi_notify(void *priv, struct icc_msg *msg)
  			/* unplug: a replug of the same TV may re-arm again, as upstream */
+ 			WRITE_ONCE(sink_gone, true);
  			verde_same_edids = 0;
 +			if (!unplugged_at)
 +				unplugged_at = ktime_get();
  			WRITE_ONCE(flava3_started, 0);
  		} else if (msg->data[1] == 0x03 ||
  			   (msg->data[1] == 0x04 && hdmi_ic_type == HDMI_IC_TYPE_FLAVA3)) {
-@@ -3545,6 +3644,79 @@ int ps5_hdmi_link_consumer(struct device *consumer)
+@@ -3611,6 +3710,79 @@ int ps5_hdmi_link_consumer(struct device *consumer)
  }
  EXPORT_SYMBOL_GPL(ps5_hdmi_link_consumer);
  
@@ -571,7 +571,7 @@ index 9a5cf8678..9737a4571 100755
  /* SPCIE adds the child once ICC is up: set the chip up, as the console does at boot. */
  static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_device_id *id)
  {
-@@ -3557,7 +3729,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
+@@ -3623,7 +3795,7 @@ static int ps5_hdmi_probe(struct auxiliary_device *adev, const struct auxiliary_
  	WRITE_ONCE(hdmi_icc, icc);
  
  	ps5_hdmi_get_configuration();
@@ -580,7 +580,7 @@ index 9a5cf8678..9737a4571 100755
  	ps5_hdmi_init_video_config();
  
  	mutex_lock(&hdmi_dev_lock);
-@@ -3576,7 +3748,9 @@ MODULE_DEVICE_TABLE(auxiliary, ps5_hdmi_ids);
+@@ -3642,7 +3814,9 @@ MODULE_DEVICE_TABLE(auxiliary, ps5_hdmi_ids);
  static struct auxiliary_driver ps5_hdmi_driver = {
  	.name = "hdmi",
  	.probe = ps5_hdmi_probe,
