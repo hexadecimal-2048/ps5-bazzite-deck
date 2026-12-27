@@ -123,4 +123,11 @@
 60-display/ps5-hdmi-config-reply.patch                  # a short HDMI configuration reply is logged and used, so a Slim or Pro cannot lose its picture over it
 60-display/ps5-verde-vrr-off.patch                     # VERDE: VRR off by default, switching it on gives no signal; hdmi.verde_vrr=1 for tests
 60-display/ps5-flava3-surround-again.patch             # FLAVA3: 5.1 and 7.1 also after a mode change made in stereo: the whole audio setup again (#132)
+20-platform/ps5-pro-usb-hotplug.patch                  # Pro: the front USB controllers stay awake, a device in an empty front port is found (official #103)
+60-display/ps5-hpd-suspend.patch                       # no errors and WARN traces for hotplug lines the PS5 doesn't have at every rest (official #102)
+60-display/ps5-flava3-vrr-packet.patch                 # FLAVA3: hdmi.vrr_ps5=1, VRR with the chip's own packet, for AV receivers (#278), off by default
+30-salina/ps5-rtc-two-years.patch                      # the clock on consoles whose PS5 corrects it by about a year (mugtaba0786, 10.01)
+60-display/ps5-flava3-audio-at-once.patch              # hdmi.audio_channels applies while the picture runs, to test the silence above 340 MHz (#274)
+60-display/ps5-keep-packet4.patch                      # the picture stays after a mode change, screen saver or screen off: DP generic packet 4 is kept (official #105, #97)
+60-display/ps5-clock-switch-after-setup.patch          # no flat picture at 4K on a cold start: one display clock switch after each stream setup (official #104)
 60-display/ps5-hdmi-lifecycle.patch                     # the chip is stopped at power-off and sleep and set up again at wake as at boot, as GameOS does; replugs no longer use up the re-arm limit; hdmi.lifecycle=0 off (WP-HDMI-CORE stage 2)
