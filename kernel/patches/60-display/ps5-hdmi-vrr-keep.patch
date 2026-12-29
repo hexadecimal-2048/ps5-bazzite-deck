@@ -1,0 +1,127 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:01:27 +0000
+Subject: [PATCH] PS5: HDMI: leave the display in VRR when VRR is switched off
+
+A desktop with automatic VRR switches it off whenever another window
+comes in front of a full screen game: the screenshot tool, a chat, a
+quick look at the browser. VRR off set the display up again, as did VRR
+on at 4K120, so every such window cost 1.5 s of black screen, or 4 s
+twice at 4K120.
+
+The chip follows whatever frame rate it gets, a steady one too, and that
+is what amdgpu sends without VRR. So leave the chip and the display in
+VRR and let VRR on take over from there. The next mode change sets the
+display up without VRR, if it is still off then.
+
+hdmi.vrr_keep=0 brings the setup back.
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+index 45e01a9fa..cd97a2426 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_ps5.c
+@@ -1084,7 +1084,7 @@ void amdgpu_dm_ps5_commit_vrr(struct amdgpu_display_manager *dm,
+ 
+ 		if (want == ps5_hdmi_get_vrr_mode() || dm->ps5_hdmi_resetup)
+ 			return;
+-		done = want && ps5_hdmi_vrr_on();
++		done = want ? ps5_hdmi_vrr_on() : ps5_hdmi_vrr_off();
+ 		if (!done)
+ 			done = ps5_hdmi_state_machine() ?
+ 			       ps5_hdmi_request_setup(PS5_VRR_SETUP_DELAY_MS) :
+diff --git a/drivers/ps5/hdmi.c b/drivers/ps5/hdmi.c
+index 9fd8d0f1b..2665a08e8 100755
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -1643,8 +1643,17 @@ MODULE_PARM_DESC(vrr_step_ms, "FLAVA3: time between the steps that switch VRR on
+ #define VRR_FOLLOW_STEP_FRL_MS	250	/* the same at 4K120, where 20 is not tested */
+ #define VRR_FOLLOW_SETTLE_MS	500	/* after the last step, before the picture comes back */
+ 
+-static bool vrr_requested;		/* VRR switched on, as last set up */
+-static bool vrr_follow;			/* ... and the chip goes to follow mode */
++/*
++ * VRR off, as when another window comes in front of a game, leaves the chip and the display in
++ * VRR: amdgpu sends a steady rate then, and the next on has nothing to do. Taking it back takes
++ * a setup, 1.5 s of black and 4 s at 4K120. The next mode change does that anyway.
++ */
++static bool vrr_keep = true;
++module_param(vrr_keep, bool, 0644);
++MODULE_PARM_DESC(vrr_keep, "FLAVA3: leave the display in VRR, at a steady rate, when VRR is switched off (default on, 0 = set the display up again without VRR; live)");
++
++static bool vrr_requested;		/* VRR switched on */
++static bool vrr_follow;			/* the chip follows, or will: after VRR off too, vrr_keep */
+ static bool vrr_follow_pending;		/* the setup's unmute waits for the follow block */
+ static bool vrr_follow_waits;		/* ... and that waits for the FRL link (vrr_after_link) */
+ static unsigned int vrr_follow_hz = 60;
+@@ -1962,7 +1971,7 @@ static void vrr_follow_fn(struct work_struct *work)
+ 	};
+ 	u8 spd[30] = { 0x83, 0x01, 0x08, 0, 0x1a, 0, 0, 0, 0, 0x07 };
+ 	struct hdmi_prog p;
+-	int i, ret, sum = 0;
++	int i, ret = 0, sum = 0;
+ 	unsigned int gen = hdmi_gen(&vrr_follow_gen);
+ 	unsigned int step = setup_frl ? VRR_FOLLOW_STEP_FRL_MS : min(READ_ONCE(vrr_step_ms), 1000U);
+ 
+@@ -2013,6 +2022,9 @@ static void vrr_follow_fn(struct work_struct *work)
+ out:
+ 	scoped_guard(hdmi_chip) {
+ 		if (!vrr_follow_over(gen)) {
++			/* nothing to keep: VRR off takes a setup */
++			if (ret)
++				WRITE_ONCE(vrr_follow, false);
+ 			hdr_catch_up();
+ 			vrr_follow_unmute();
+ 		}
+@@ -3795,6 +3807,22 @@ bool ps5_hdmi_request_setup(unsigned int delay)
+ }
+ EXPORT_SYMBOL_GPL(ps5_hdmi_request_setup);
+ 
++/**
++ * ps5_hdmi_vrr_off() - VRR off in the running picture
++ *
++ * The display stays in VRR, for amdgpu to send it a steady rate.
++ * Returns false if VRR off takes a setup: ps5_hdmi_request_setup().
++ */
++bool ps5_hdmi_vrr_off(void)
++{
++	guard(hdmi_chip)();
++	if (!READ_ONCE(vrr_keep) || !hdmi_sm || !READ_ONCE(vrr_follow))
++		return false;
++	vrr_requested = false;
++	return true;
++}
++EXPORT_SYMBOL_GPL(ps5_hdmi_vrr_off);
++
+ /**
+  * ps5_hdmi_vrr_on() - VRR on in the running picture
+  *
+@@ -3802,10 +3830,17 @@ EXPORT_SYMBOL_GPL(ps5_hdmi_request_setup);
+  */
+ bool ps5_hdmi_vrr_on(void)
+ {
+-	if (!READ_ONCE(vrr_live) || !hdmi_sm || !ps5_hdmi_get_caps().vrr_follow)
++	if (!hdmi_sm || !ps5_hdmi_get_caps().vrr_follow)
+ 		return false;
+ 
+ 	guard(hdmi_chip)();
++	/* still in VRR: ps5_hdmi_vrr_off() */
++	if (READ_ONCE(vrr_follow)) {
++		vrr_requested = true;
++		return true;
++	}
++	if (!READ_ONCE(vrr_live))
++		return false;
+ 	/* not during another switch, nor right before a setup or the sound's part of one */
+ 	if (setup_frl || !flava3_running() || READ_ONCE(vrr_follow_pending))
+ 		return false;
+diff --git a/include/linux/ps5.h b/include/linux/ps5.h
+index 23237b128..1ac2d7ec3 100644
+--- a/include/linux/ps5.h
++++ b/include/linux/ps5.h
+@@ -119,6 +119,7 @@ struct ps5_usbc_state {
+ int ps5_hdmi_vrr_range(int *min_hz, int *max_hz, const char **src);
+ bool ps5_hdmi_get_vrr_mode(void);
+ bool ps5_hdmi_vrr_on(void);
++bool ps5_hdmi_vrr_off(void);
+ bool ps5_hdmi_state_machine(void);
+ bool ps5_hdmi_one_setup(void);
+ bool ps5_hdmi_sink_present(void);
