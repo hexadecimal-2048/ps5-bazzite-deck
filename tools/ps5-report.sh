@@ -603,7 +603,7 @@ echo "  firmware: $(ls /etc/firmware/nxp/ /lib/firmware/nxp/pcieuartiw620_combo_
 echo "  Bluetooth firmware, for a module reset: $(f=$(ls /etc/firmware/ps5/iw620_bt.bin /lib/firmware/ps5/iw620_bt.bin 2>/dev/null | head -1); if [ -n "$f" ]; then echo "$(stat -c %s "$f") bytes, sha256 $(sha256sum "$f" | cut -c1-16)"; else echo 'not dumped by the loader'; fi)"
 echo "  from the loader via the initrd (/run/ps5): $(if [ -d /run/ps5 ]; then sudo find /run/ps5 -type f 2>/dev/null | sed 's#^/run/ps5/##' | tr '\n' ' '; echo; elif [ "$WARM" -gt 0 ]; then echo 'nothing: a warm reboot does not go through the loader'; else echo 'nothing: loader older than v2.13'; fi)"
 journalctl -b -u ps5-stage-firmware -u ps5-wifi-repair --no-pager -o cat 2>/dev/null | tail -4 | sed 's/^/  /'
-k | grep -i -e moal -e mlan -e wlan -e mt79 -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' | last 10
+k | grep -i -e moal -e mlan -e wlan -e mt79 -e iw620 -e 'cmd id' -e adma -e 'firmware' | grep -i -e fail -e error -e timeout -e 'already running' | last 10
 [ -n "$W" ] && journalctl -b --no-pager -o short _TRANSPORT=kernel + _SYSTEMD_UNIT=NetworkManager.service 2>/dev/null |
   grep -E "kernel: $W: (deauth|disassoc|disconnect|[Cc]onnection to AP|associated)|\($W\): state change|NetworkManager state is now" |
   sed -E 's/^[A-Z][a-z]{2} +[0-9]+ ([0-9:]+) [^ ]+ /  \1 /' | tail -12
@@ -681,6 +681,12 @@ if [ -n "$RAILS" ]; then
     echo "  Firmware maximum candidates: explicit root-only diagnostic available; not sampled by ps5-report"
   else echo "  Firmware maximum candidates: not exposed"; fi
 else echo "  Electrical provider: unavailable (see admission above)"; fi
+# The CPU rail's energy counter, where MangoHud and btop read CPU power: its average over one second.
+ZONE=; for z in /sys/class/powercap/*; do [ "$(cat "$z/name" 2>/dev/null)" = package-0 ] && ZONE=$z && break; done
+if [ -z "$ZONE" ]; then echo "  CPU energy counter: not exposed"
+elif E0=$(cat "$ZONE/energy_uj" 2>/dev/null) && T0=$(date +%s%N) && sleep 1 && E1=$(cat "$ZONE/energy_uj" 2>/dev/null) && T1=$(date +%s%N); then
+  echo "  CPU energy counter: $(((E1 - E0) * 1000000 / (T1 - T0))) mW over one second"
+else echo "  CPU energy counter: no reading right now"; fi
 # The measured GPU clock (freq1_input), beside what Linux asked the SMU for. In boost the SMU picks the clock itself.
 GCLK=; for h in /sys/class/hwmon/hwmon*; do [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] && GCLK=$h/freq1_input && break; done
 if [ ! -e "$GCLK" ]; then echo "  GPU clock: no measured value exposed"
@@ -739,11 +745,11 @@ grep -h '^PS5_SCANOUT' /sys/kernel/debug/dri/*/amdgpu_vram_mm 2>/dev/null | sed 
 echo "  Memory: $(grep -o '\[[a-z]*\]' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) huge pages, GTT $(($(cat /sys/module/ttm/parameters/pages_limit 2>/dev/null || echo 0) / 262144)) GiB, swap $(swapon --show=NAME,SIZE --noheadings 2>/dev/null | tr -s ' ' | tr '\n' ',' | sed 's/,$//')"
 thp_sizes() { for d in /sys/kernel/mm/transparent_hugepage/hugepages-*kB; do [ -r "$d/$1" ] || continue; s=$(grep -o '\[[a-z_]*\]' "$d/$1"); [ "$s" = "[never]" ] || echo "${d##*hugepages-}$s"; done | sort -n | tr '\n' ' '; }
 echo "  Huge page sizes (mTHP): anon $(thp_sizes enabled)| shmem $(thp_sizes shmem_enabled)"
-echo "  HDMI: $(cd /sys/module/hdmi/parameters 2>/dev/null && { [ -e hdcp ] && set -- hdcp vrr frl_4k120 || set -- verde_hdcp flava3_hdcp; for f; do printf '%s=%s ' "$f" "$(cat "$f" 2>/dev/null)"; done; })audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null) frl_yuv420=$(cat /sys/module/hdmi/parameters/frl_yuv420 2>/dev/null) vrr_after_link=$(cat /sys/module/hdmi/parameters/vrr_after_link 2>/dev/null) short_setup=$(cat /sys/module/hdmi/parameters/short_setup 2>/dev/null) vrr_live=$(cat /sys/module/hdmi/parameters/vrr_live 2>/dev/null) vrr_step_ms=$(cat /sys/module/hdmi/parameters/vrr_step_ms 2>/dev/null) ps5_live_hdr=$(cat /sys/module/amdgpu/parameters/ps5_live_hdr 2>/dev/null)"
+echo "  HDMI: $(cd /sys/module/hdmi/parameters 2>/dev/null && { [ -e hdcp ] && set -- hdcp vrr frl_4k120 || set -- verde_hdcp flava3_hdcp; for f; do printf '%s=%s ' "$f" "$(cat "$f" 2>/dev/null)"; done; })audio_channels=$(cat /sys/module/hdmi/parameters/audio_channels 2>/dev/null) frl_yuv420=$(cat /sys/module/hdmi/parameters/frl_yuv420 2>/dev/null) frl_yuv422=$(cat /sys/module/hdmi/parameters/frl_yuv422 2>/dev/null) short_setup=$(cat /sys/module/hdmi/parameters/short_setup 2>/dev/null) vrr_live=$(cat /sys/module/hdmi/parameters/vrr_live 2>/dev/null) ps5_live_hdr=$(cat /sys/module/amdgpu/parameters/ps5_live_hdr 2>/dev/null)"
 k | grep -o -e 'HDCP mode [0-3] (SMU firmware.*' -e '4K120 as 4:2:0 refused.*' | sort -u | sed 's/^/  HDMI: /'
-# tsc=nowatchdog and the black screen at boot it brought (kernel/patches/60-display/ps5-black-screen-fix.patch)
+# tsc=nowatchdog and the black screen at boot it brought (kernel/patches/60-display/ps5-display.patch)
 echo "  Timers: clocksource $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null), high resolution $(sudo grep -m1 'hres_active' /proc/timer_list 2>/dev/null | grep -q ': *1' && echo on || echo off)"
-echo "  Boot picture: ps5_dentist_kick=$(cat /sys/module/amdgpu/parameters/ps5_dentist_kick 2>/dev/null) ps5_underflow_recovery=$(cat /sys/module/amdgpu/parameters/ps5_underflow_recovery 2>/dev/null)"
+echo "  Boot picture:"
 k | grep -e 'display clock divider' -e 'underflowing' -e 'off/on failed' | last 6
 k | grep -e 'RTC' -e 'ps5_rtc' | last 3
 # a start that stayed black is reported from the next one
