@@ -35,6 +35,9 @@
 60-display/ps5-hdmi-frl-status.patch       # FLAVA3: 4K120 at FRL rate 3 falls back again; a failed link logs what the display says
 50-gpu/ps5-scanout-pin.patch               # framebuffers go to the scanout segment again (amdgpu.ps5_scanout_segment)
 50-gpu/ps5-scanout-size.patch              # the scanout segment may be larger than half the VRAM
+50-gpu/ps5-sdma-stop.patch                 # suspend and shutdown stop the rings of both copy engines
+50-gpu/ps5-sdma-reset.patch                # the copy engines are reset on resume, as at driver load
+50-gpu/ps5-gfx-kiq-stop.patch              # the GPU's control queue is taken down before its processor is halted
 60-display/ps5-hdmi-stream-audio.patch     # HDMI sound set up for the stream's rate, channels and format, on VERDE too (hdmi.audio_channels=2 fixed)
 60-display/ps5-hdmi-cycle-hdr.patch        # VRR off with HDR on no longer mutes 0.7 s before its setup
 20-platform/ps5-sleep-clock.patch          # the time asleep comes from the TSC, not from the clock chip's whole seconds (ps5.s2idle_tsc=0 off)

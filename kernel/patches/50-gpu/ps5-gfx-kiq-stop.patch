@@ -1,0 +1,65 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:45:00 +1100
+Subject: [PATCH] drm/amdgpu/gfx10: take the KIQ off the MEC before halting it
+
+gfx_v10_0_hw_fini() halts the MEC with the KIQ still active. If the GPU
+keeps its power over a suspend, gfx_v10_0_kiq_init_register() finds the
+queue active on resume and asks a halted MEC to dequeue it. That always
+runs into the timeout, and then the queue is set up while it is active.
+
+On the PS5 this took 250 ms on every resume, and once the KIQ did not
+answer afterwards and the resume failed (-110). With this change it takes
+0.5 ms, as at a cold boot, and six resumes out of six worked.
+
+Dequeue it while the MEC still runs, as gfx_v9_0_hw_fini() does.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -7681,6 +7681,37 @@ err_priv_inst:
+ 	return r;
+ }
+ 
++/*
++ * Take the KIQ off the MEC while that still runs. A halted MEC can't dequeue
++ * it, so a GPU that keeps its power would start again with the old queue.
++ */
++static void gfx_v10_0_kiq_fini_register(struct amdgpu_device *adev)
++{
++	struct amdgpu_ring *ring = &adev->gfx.kiq[0].ring;
++	int j;
++
++	mutex_lock(&adev->srbm_mutex);
++	nv_grbm_select(adev, ring->me, ring->pipe, ring->queue, 0);
++
++	if (RREG32_SOC15(GC, 0, mmCP_HQD_ACTIVE) & 1) {
++		WREG32_SOC15(GC, 0, mmCP_HQD_DEQUEUE_REQUEST, 1);
++		for (j = 0; j < adev->usec_timeout; j++) {
++			if (!(RREG32_SOC15(GC, 0, mmCP_HQD_ACTIVE) & 1))
++				break;
++			udelay(1);
++		}
++		if (j == adev->usec_timeout) {
++			dev_warn(adev->dev, "KIQ dequeue timed out\n");
++			WREG32_SOC15(GC, 0, mmCP_HQD_ACTIVE, 0);
++		}
++		WREG32_SOC15(GC, 0, mmCP_HQD_DEQUEUE_REQUEST, 0);
++	}
++	WREG32_SOC15(GC, 0, mmCP_HQD_PQ_DOORBELL_CONTROL, 0);
++
++	nv_grbm_select(adev, 0, 0, 0, 0);
++	mutex_unlock(&adev->srbm_mutex);
++}
++
+ static int gfx_v10_0_hw_fini(struct amdgpu_ip_block *ip_block)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+@@ -7715,6 +7746,8 @@ static int gfx_v10_0_hw_fini(struct amdg
+ 		 */
+ 		return 0;
+ 	}
++	if (!adev->no_hw_access)
++		gfx_v10_0_kiq_fini_register(adev);
+ 	gfx_v10_0_cp_enable(adev, false);
+ 	gfx_v10_0_enable_gui_idle_interrupt(adev, false);
+ 

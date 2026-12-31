@@ -1,0 +1,24 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:45:00 +1100
+Subject: [PATCH] drm/amdgpu/sdma5.0: reset the PS5's SDMA on resume
+
+With both rings stopped before a suspend, the first SDMA ring still fails
+its test on resume if the GPU kept its power (-110, no picture). The
+microcode is loaded again on resume, so reset both engines before it, as at
+driver load.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+--- a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+@@ -1507,6 +1507,11 @@ static int sdma_v5_0_suspend(struct amdg
+ 
+ static int sdma_v5_0_resume(struct amdgpu_ip_block *ip_block)
+ {
++#ifdef CONFIG_X86_PS5
++	/* The microcode is loaded again: reset first, as in early_init. */
++	sdma_v5_0_soft_reset_engine(ip_block->adev, 0);
++	sdma_v5_0_soft_reset_engine(ip_block->adev, 1);
++#endif
+ 	return sdma_v5_0_hw_init(ip_block);
+ }
+ 

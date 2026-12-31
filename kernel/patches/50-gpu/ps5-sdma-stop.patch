@@ -1,0 +1,23 @@
+From: hexadecimal-2048 <362873534+hexadecimal-2048@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:45:00 +1100
+Subject: [PATCH] drm/amdgpu/sdma5.0: stop the rings of both engines
+
+sdma_v5_0_enable() passes 1 << inst_mask to sdma_v5_0_gfx_stop(), which
+takes the mask itself. With two engines that is 1 << 3, an instance that
+does not exist, so neither ring is disabled when the engines are halted.
+
+If the GPU keeps its power over a suspend, the engines start again on
+resume with their old rings still enabled, before the rings are set up.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+--- a/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/sdma_v5_0.c
+@@ -663,7 +663,7 @@ static void sdma_v5_0_enable(struct amdg
+ 
+ 	inst_mask = GENMASK(adev->sdma.num_instances - 1, 0);
+ 	if (!enable) {
+-		sdma_v5_0_gfx_stop(adev, 1 << inst_mask);
++		sdma_v5_0_gfx_stop(adev, inst_mask);
+ 		sdma_v5_0_rlc_stop(adev);
+ 	}
+ 
